@@ -6,7 +6,7 @@ Every error, crash and refused request is written to the logs as one line you ca
 message you can copy and paste. The same problem is sent once and then counted, so one bug on a busy shop is a few messages and
 not a flood. Nothing a customer typed is ever included: only where it happened, which field was refused and the message.
 
-No dependencies. React is an optional peer, only for the crash screens. About 6 kB.
+No dependencies. React is an optional peer, only for the crash screens.
 
 - **`[error]`** something unexpected broke on the server
 - **`[rejected]`** a request was refused because it was invalid (the field and the message, never the value)
@@ -133,6 +133,210 @@ request. It has a second and a half; when it fails or is slow the message goes o
 once, and the next message lists the others it also happened to, so nobody is missed. Only put in what you already hold about the person,
 never what they typed.
 
+### Say who it happened to, for one alert (`who`)
+
+`setWho` answers the same question for every alert. When the place that catches the error already knows the person, say so there with
+`extra.who`. It is shown as the alert's **Who** block and wins over `setWho` for that alert:
+
+```ts
+import { reportError, type WatchWho } from "@demonbloodx2/watchtower";
+
+const who: WatchWho = {
+  Name: "Ama Mensah",
+  Role: "Owner",
+  Shop: "Ama's Gadgets",
+  Phone: "+233 24 123 4567",
+  WhatsApp: "+233241234567",
+  Email: "ama@example.com",
+  Account: "acc_8f3a",
+  Open: "https://admin.example.com/shops/ama",
+};
+
+try {
+  await saveProduct();
+} catch (error) {
+  reportError("POST /api/products", error, { who });
+}
+```
+
+In Telegram, `Phone` is a tap-to-call link, `WhatsApp` and `Open` are links, `Email` is a mailto link. Everything else is plain text, and
+every value is escaped, so a name can never break the message. Each value is cut to 200 characters, and a who holds at most 12 fields.
+
+Only `who` and `affected` from `extra` are ever shown in Telegram. Any other field of `extra` goes to the logs and nowhere else.
+Reporting never throws, whatever it is given.
+
+### When it happens to several people (`affected`)
+
+```ts
+reportError("POST /api/import", error, {
+  affected: [
+    { Name: "Ama Mensah", Phone: "+233241234567", Account: "acc_8f3a" },
+    { Name: "Kofi Boateng", Phone: "+233201234567", Account: "acc_21bc" },
+  ],
+});
+```
+
+They are listed under **Affected**, each with their contact lines, up to 10, then "and N more".
+
+### Repeats never hide people
+
+The same failure is still sent once and counted. But the people it happened to are kept, told apart by `Account`, or by `Phone` when
+there is no account:
+
+- a repeat from **someone not yet named** is sent straight away, as "Same problem again, to someone new", with their contact lines;
+- a repeat from someone already named is only counted;
+- anyone held back (for example by the per-minute limit) is listed, with contact lines, in the next message: up to 10, then "and N more".
+
+A person with neither `Account` nor `Phone` cannot be told apart, so a repeat from them is counted as before, and the next message lists them
+by their first two values.
+
+## See everything, not only thrown errors
+
+Four more ways something goes wrong that no error ever shows, and one promise about Watchtower itself.
+
+### 1. Down alerts, from outside
+
+An app that is down cannot tell you it is down, so a small program outside the apps opens each app's health address every five minutes.
+It alerts when the address fails **twice in a row**, and again when it is back, with how long it was down.
+
+In each app, `app/api/health/route.ts` answers fast (each check gets two seconds, and they run together) and checks the database:
+
+```ts
+import { healthCheck } from "@demonbloodx2/watchtower/next";
+import { db } from "@/lib/db";
+
+export const dynamic = "force-dynamic";
+export const GET = healthCheck({ database: () => db.command({ ping: 1 }) });
+```
+
+It answers `200 {"ok":true,"checks":{"database":"ok"}}`, or `503` naming the check that failed or timed out. Let `/api/health` through any
+middleware that asks people to sign in.
+
+**You never keep a list of apps.** An app that uses Watchtower tells the monitor it exists, with its name and health address, each time its server
+starts in production (`watchConsole()` does it; `register()` does it by hand). So a new app is watched from its first deploy. Set
+`WATCHTOWER_MONITOR_URL` and `WATCHTOWER_MONITOR_KEY` once as shared environment variables for your whole Vercel team, and every app, old and
+new, picks them up. Only production registers: previews and local development never do. The one thing a new app needs is its health route
+above; until it has one, the monitor says so once ("NO HEALTH ROUTE") instead of calling it down. An app deleted for good is said to be down
+for two weeks, then forgotten. The `WATCHTOWER_APPS` list below is optional, for an app that does not use the package.
+
+Run the monitor once, anywhere that stays on (a small server, Railway, Fly, Render):
+
+```bash
+WATCHTOWER_APPS="shop=https://shop.example.com/api/health,passa=https://passa.example.com/api/health" \
+WATCHTOWER_MONITOR_KEY=<a long secret> TELEGRAM_BOT_TOKEN=<token> TELEGRAM_CHAT_ID=<chat id> \
+npx watchtower-monitor
+```
+
+Or give it a file, `npx watchtower-monitor watchtower.json`:
+
+```json
+{
+  "apps": [{ "name": "shop.example.com", "url": "https://shop.example.com/api/health" }],
+  "jobs": { "send-reminders": { "every": "1h", "grace": "10m", "app": "shop.example.com" } },
+  "statePath": "watchtower-state.json",
+  "timeZone": "UTC",
+  "digestHour": 8
+}
+```
+
+Its state is written to `statePath` after every change, so a restart forgets nothing. `--once` checks one time and exits, for a scheduler.
+Add `WATCHTOWER_MONITOR_URL` (where the monitor listens, port 8787 or `PORT`) and the same `WATCHTOWER_MONITOR_KEY` to each app for the next two.
+
+#### On Vercel, with no always-on server
+
+**The ready-made project is in the [`monitor/`](monitor) folder of this repository: deploy it as its own Vercel project with Root Directory `monitor`, and set the environment variables in its `.env.example`.** What it contains, if you would rather write it yourself:
+
+The monitor can run on Vercel too, in its own small project. Nothing stays on between requests there, so the state lives in a database
+you give it (`store`), and a Vercel Cron job runs the check. `app/api/watchtower/[...path]/route.ts`:
+
+```ts
+import { vercelMonitor } from "@demonbloodx2/watchtower/monitor";
+import { db } from "@/lib/db";   // your MongoDB
+
+const state = db.collection("watchtower");
+const store = {
+  load: async () => (await state.findOne({ _id: "state" }))?.state,
+  save: async (s: unknown) => { await state.updateOne({ _id: "state" }, { $set: { state: s } }, { upsert: true }); },
+};
+
+export const { GET, POST } = vercelMonitor({
+  apps: [{ name: "shop.example.com", url: "https://shop.example.com/api/health" }],
+  jobs: { "send-reminders": { every: "1h", app: "shop.example.com" } },
+  store,
+});
+export const maxDuration = 60;
+```
+
+`vercel.json`:
+
+```json
+{ "crons": [{ "path": "/api/watchtower/tick", "schedule": "*/5 * * * *" }] }
+```
+
+Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` and `WATCHTOWER_MONITOR_KEY` on that project; Vercel gives the cron its own `CRON_SECRET`, which
+the route checks. In each app set `WATCHTOWER_MONITOR_URL=https://<the monitor project>/api/watchtower` and the same
+`WATCHTOWER_MONITOR_KEY`. Every call is a fresh server that reads the state first and writes it after, so a down count, a late job, a
+provider state and an alert Telegram would not take all carry over to the next run. Two things to know: Vercel's free Hobby plan only runs a cron
+once a day, so a five-minute check needs Pro; and the daily "Watchtower is alive" line is sent by whichever run comes first after `digestHour`.
+
+### 2. Jobs that silently stop
+
+A scheduled job says it ran, every time it runs:
+
+```ts
+import { checkIn } from "@demonbloodx2/watchtower";
+
+export async function GET() {
+  await sendReminders();
+  await checkIn("send-reminders", { every: "1h", grace: "10m" });   // grace defaults to 10 minutes
+  return Response.json({ ok: true });
+}
+```
+
+If it has not checked in within `every` plus `grace`, the monitor alerts: "send-reminders has not run since 14:00", once, and says so again when
+it runs. Listing the job in the monitor's file (above) also catches a job that never started. Call `checkIn` after the work, so a job
+that crashes half way is also noticed.
+
+### 3. Provider health
+
+What hurts customers before an error shows it. An alert goes out **once when the state changes** (ok, warning, problem), never on every look:
+
+```ts
+import { providerBalance, providerSender, providerKeyExpiry } from "@demonbloodx2/watchtower";
+
+await providerBalance("Hubtel SMS", balance, { min: 50, unit: "GHS" });      // below 50 is a warning, 0 or less a problem
+await providerSender("Hubtel SMS", senderIdApproved, { sender: "Agoo" });    // not approved is a problem
+await providerKeyExpiry("Paystack", keyExpiresAt, { warnDays: 14 });        // inside 14 days is a warning, expired a problem
+// anything else: reportProvider("Paystack", "webhook", "problem", "Webhooks are failing")
+```
+
+Run them from a scheduled job. With `WATCHTOWER_MONITOR_URL` set the state is kept in the monitor, so it is not repeated by servers that
+start fresh on every request. The first look that finds everything fine says nothing.
+
+### 4. Slow is broken too
+
+A page or API route slower than the limit (`slowMs`, default 5 seconds) is reported as a note, grouped by route: the first is sent, the
+rest are counted with the people they happened to, and the next note (after `slowQuietMs`, default 30 minutes) says how many, how slow
+at worst, and who.
+
+```ts
+import { timedHandler, reportSlow } from "@demonbloodx2/watchtower/next";
+
+export const GET = timedHandler("GET /api/orders", async (request) => { /* ... */ });   // measures it for you
+// or by hand: reportSlow("GET /api/orders", milliseconds, { who, page: "/shop/orders" });
+```
+
+### 5. Watchtower says when it cannot deliver
+
+If Telegram cannot be reached (or answers with a server error), the alert is **kept**, written to the logs with its whole text (search for
+`[undelivered]`), and tried again after 30 seconds, 1, 2, 5 and 10 minutes (`retryMs`). When it gets through it starts with "Delayed: first tried
+at 14:02". Where a host freezes the server between requests, the next message that does get through also sends whatever is waiting. One
+Telegram refuses outright (a wrong token) is logged and not retried.
+
+Once a day the monitor sends **"Watchtower is alive"**: the alerts sent, the repeats it counted instead, slow notes, provider changes, what was
+delivered late and what could not be delivered at all, which apps are up, which jobs are on time and which providers need attention. No
+line that day means something is wrong with Watchtower itself. Apps without the monitor can call `sendDigest()` from a daily job.
+
 ## Refused requests
 
 Pass a zod error's issues straight in:
@@ -179,19 +383,70 @@ process.on("uncaughtException", (e) => reportError("uncaught", e));
 | `app` | the host's deployment address, else `local` | Named in every message |
 | `quietMs` | 5 minutes | The same problem is sent once, then counted, and mentioned again after this |
 | `perMinute` | 12 | The most messages one server sends in a minute |
+| `slowMs`, `slowQuietMs` | 5 seconds, 30 minutes | A route slower than this is a note; the same route is mentioned again after the quiet time |
+| `retryMs` | 30s, 1m, 2m, 5m, 10m | When Telegram cannot be reached, the waits before each try again |
+| `timeZone` | `UTC` | Where times in messages are shown |
+| `monitorUrl`, `monitorKey` | `WATCHTOWER_MONITOR_URL`, `WATCHTOWER_MONITOR_KEY` | The outside monitor, for `checkIn` and provider reports |
 
 On Vercel the message is sent after the response has gone, so nobody waits on Telegram. Elsewhere it is sent in the background. If
 Telegram is down, the error is still in your logs.
 
 ## What a message looks like
 
+Every alert has the same shape, so you always know where to look. The first line is the **project** and a **status**, then what it means,
+then three blocks in this order: **Who** (the person and how to reach them), **Where** (the app, the page, the feature or route, and the
+file and function in our code) and **How** (what they were doing, what they saw, the real cause in the server's or provider's own words,
+and how many people or times).
+
 ```
-REFUSED a request
-shop.example.com (production) a1b2c3d
-Where: POST /api/orders
-Fields: whatsappNumber: String must contain at least 1 character(s)
-Also happened 12 more times since the last message.
+shop.example.com · 🔴 STUCK, reach out now
+ERROR on the server
+What it means: A mistake in our own code: a screen asked for something that was not there. It is not their fault.
+What to do: Tell them we are on it, and send this whole message to whoever builds the app.
+Who:
+Name: Ama Mensah
+Phone: +233 24 123 4567        <- tap to call
+WhatsApp: +233241234567        <- tap to chat
+Account: acc_8f3a
+Where:
+App: shop.example.com (production) a1b2c3d
+Page: /shop/ama/products
+Also seen on: /shop/ama/orders, /shop/kofi/products
+Feature: POST /api/products
+Code: saveProduct in .next/server/app/api/products/route.js:41
+How:
+Doing: Running POST /api/products
+Saw: The action did not go through
+Cause: Cannot read properties of undefined (reading 'price')
+How many: 3 times since the last message, 2 people
 ```
+
+### The status
+
+| Status | Means | Do |
+|---|---|---|
+| 🔴 STUCK | They could not do what they came to do | Reach out now |
+| 🟡 HAD TROUBLE | A problem they can get past, for example by refreshing | A short check-in helps |
+| 🔵 BLIP | It passed by itself, for example a database hiccup | No call needed |
+| 🟢 FOR INFO | Nothing for the person to do, for example a form turned away | For the record |
+| 🟠 SPREADING | One of the last three that keeps happening (five times, or three people) | Fix the app, then reach everyone listed |
+
+Anything not explained yet is 🔴 STUCK, so a new problem is never taken lightly. Give your own explanations a status:
+`explain: [{ match: /Paystack/, means: "Paystack did not answer.", status: "trouble" }]`.
+
+### Where, filled in for you, or set exactly
+
+Where is worked out from the report's `where`, the request (the page and the route) and the first line of the stack that is in your own
+code. To set it exactly, pass an object; what you leave out is still filled in:
+
+```ts
+reportError("POST /api/pay", error, {
+  who,
+  where: { App: "Shop", Page: "Checkout", Feature: "Pay with MoMo", Code: "chargeCard in lib/pay.ts" },
+});
+```
+
+When repeats of one failure are grouped, the message shows each different page where it happened ("Also seen on").
 
 ## Licence
 

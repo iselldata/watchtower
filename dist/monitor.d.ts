@@ -1,0 +1,263 @@
+import { WatchtowerOptions, ProviderState, WatchExtra, Issue, WatchWho, WatchPlace } from './index.js';
+
+interface MonitorApp {
+    name: string;
+    url: string;
+}
+interface MonitorJob {
+    every: string | number;
+    grace?: string | number;
+    app?: string;
+}
+interface MonitorStore {
+    load(): unknown | Promise<unknown>;
+    save(state: unknown): void | Promise<void>;
+}
+interface MonitorOptions extends WatchtowerOptions {
+    apps?: MonitorApp[];
+    ignore?: string[];
+    jobs?: Record<string, MonitorJob>;
+    failures?: number;
+    checkEveryMs?: number;
+    key?: string;
+    statePath?: string;
+    store?: MonitorStore;
+    digestHour?: number;
+    now?: () => number;
+}
+type AppState = {
+    fails: number;
+    firstFail?: number;
+    down?: number;
+    lastOk?: number;
+    why?: string;
+    missing?: number;
+};
+type JobState = {
+    last: number;
+    every: number;
+    grace: number;
+    app?: string;
+    late?: number;
+};
+type State = {
+    apps: Record<string, AppState>;
+    jobs: Record<string, JobState>;
+    providers: Record<string, ProviderState>;
+    digestDay?: string;
+    registered: Record<string, {
+        url: string;
+        at: number;
+    }>;
+    queue: {
+        html: string;
+        first: number;
+        failures: number;
+    }[];
+};
+declare function createMonitor(options?: MonitorOptions): {
+    tick: () => Promise<void>;
+    handle: (request: Request) => Promise<Response>;
+    digest: (force?: boolean) => Promise<void>;
+    start: (port?: number) => {
+        stop: () => void;
+    };
+    state: () => State;
+    watch: {
+        reportError: (where: string, error: unknown, extra?: WatchExtra) => void;
+        reportRejected: (where: string, issues: Issue[]) => void;
+        reportBrowserError: (body: unknown, userAgent: string | null) => void;
+        handleBrowserErrorReport: (request: Request) => Promise<Response>;
+        handleErrorReportTest: (request: Request) => Promise<Response>;
+        onRequestError: (error: unknown, request: {
+            path: string;
+            method: string;
+        }, context: {
+            routerKind?: string;
+            routePath?: string;
+            routeType?: string;
+        }) => void;
+        watchConsole: () => void;
+        setWho: (fn: WatchtowerOptions["who"]) => void;
+        reportSlow: (route: string, ms: number, extra?: {
+            who?: WatchWho;
+            affected?: WatchWho[];
+            page?: string;
+            limitMs?: number;
+            where?: WatchPlace;
+        }) => void;
+        timed: <T>(route: string, fn: () => T | Promise<T>, extra?: Parameters<(route: string, ms: number, extra?: {
+            who?: WatchWho;
+            affected?: WatchWho[];
+            page?: string;
+            limitMs?: number;
+            where?: WatchPlace;
+        }) => void>[2]) => Promise<T>;
+        timedHandler: <A extends unknown[], R>(route: string, handler: (...args: A) => R | Promise<R>, extra?: Parameters<(route: string, ms: number, extra?: {
+            who?: WatchWho;
+            affected?: WatchWho[];
+            page?: string;
+            limitMs?: number;
+            where?: WatchPlace;
+        }) => void>[2]) => (...args: A) => Promise<R>;
+        healthCheck: (checks?: Record<string, () => unknown>, o?: {
+            timeoutMs?: number;
+        }) => (_request?: Request) => Promise<Response>;
+        checkIn: (job: string, o?: {
+            every?: string | number;
+            grace?: string | number;
+        }) => Promise<boolean>;
+        reportProvider: (provider: string, check: string, state: ProviderState, detail?: string, o?: {
+            app?: string;
+        }) => Promise<boolean>;
+        providerBalance: (provider: string, balance: number, o: {
+            min: number;
+            unit?: string;
+            check?: string;
+            app?: string;
+        }) => Promise<boolean>;
+        providerSender: (provider: string, approved: boolean, o?: {
+            sender?: string;
+            check?: string;
+            app?: string;
+        }) => Promise<boolean>;
+        providerKeyExpiry: (provider: string, expires: Date | string | number, o?: {
+            warnDays?: number;
+            check?: string;
+            app?: string;
+        }) => Promise<boolean>;
+        sendDigest: (rows?: string[]) => Promise<void>;
+        announce: (o: {
+            project?: string;
+            status: string;
+            label: string;
+            means: string;
+            todo?: string;
+            who?: WatchWho;
+            everyone?: string;
+            place?: {
+                app?: string;
+                page?: string;
+                feature?: string;
+                code?: string;
+            };
+            how: [string, string][];
+        }) => Promise<void>;
+        flush: () => Promise<void>;
+        providerStates: Map<string, ProviderState>;
+        queue: {
+            html: string;
+            first: number;
+            failures: number;
+        }[];
+        register: (o?: {
+            url?: string;
+        }) => Promise<boolean>;
+    };
+};
+declare function vercelMonitor(options: MonitorOptions): {
+    GET: (request: Request) => Promise<Response>;
+    POST: (request: Request) => Promise<Response>;
+    monitor: {
+        tick: () => Promise<void>;
+        handle: (request: Request) => Promise<Response>;
+        digest: (force?: boolean) => Promise<void>;
+        start: (port?: number) => {
+            stop: () => void;
+        };
+        state: () => State;
+        watch: {
+            reportError: (where: string, error: unknown, extra?: WatchExtra) => void;
+            reportRejected: (where: string, issues: Issue[]) => void;
+            reportBrowserError: (body: unknown, userAgent: string | null) => void;
+            handleBrowserErrorReport: (request: Request) => Promise<Response>;
+            handleErrorReportTest: (request: Request) => Promise<Response>;
+            onRequestError: (error: unknown, request: {
+                path: string;
+                method: string;
+            }, context: {
+                routerKind?: string;
+                routePath?: string;
+                routeType?: string;
+            }) => void;
+            watchConsole: () => void;
+            setWho: (fn: WatchtowerOptions["who"]) => void;
+            reportSlow: (route: string, ms: number, extra?: {
+                who?: WatchWho;
+                affected?: WatchWho[];
+                page?: string;
+                limitMs?: number;
+                where?: WatchPlace;
+            }) => void;
+            timed: <T>(route: string, fn: () => T | Promise<T>, extra?: Parameters<(route: string, ms: number, extra?: {
+                who?: WatchWho;
+                affected?: WatchWho[];
+                page?: string;
+                limitMs?: number;
+                where?: WatchPlace;
+            }) => void>[2]) => Promise<T>;
+            timedHandler: <A extends unknown[], R>(route: string, handler: (...args: A) => R | Promise<R>, extra?: Parameters<(route: string, ms: number, extra?: {
+                who?: WatchWho;
+                affected?: WatchWho[];
+                page?: string;
+                limitMs?: number;
+                where?: WatchPlace;
+            }) => void>[2]) => (...args: A) => Promise<R>;
+            healthCheck: (checks?: Record<string, () => unknown>, o?: {
+                timeoutMs?: number;
+            }) => (_request?: Request) => Promise<Response>;
+            checkIn: (job: string, o?: {
+                every?: string | number;
+                grace?: string | number;
+            }) => Promise<boolean>;
+            reportProvider: (provider: string, check: string, state: ProviderState, detail?: string, o?: {
+                app?: string;
+            }) => Promise<boolean>;
+            providerBalance: (provider: string, balance: number, o: {
+                min: number;
+                unit?: string;
+                check?: string;
+                app?: string;
+            }) => Promise<boolean>;
+            providerSender: (provider: string, approved: boolean, o?: {
+                sender?: string;
+                check?: string;
+                app?: string;
+            }) => Promise<boolean>;
+            providerKeyExpiry: (provider: string, expires: Date | string | number, o?: {
+                warnDays?: number;
+                check?: string;
+                app?: string;
+            }) => Promise<boolean>;
+            sendDigest: (rows?: string[]) => Promise<void>;
+            announce: (o: {
+                project?: string;
+                status: string;
+                label: string;
+                means: string;
+                todo?: string;
+                who?: WatchWho;
+                everyone?: string;
+                place?: {
+                    app?: string;
+                    page?: string;
+                    feature?: string;
+                    code?: string;
+                };
+                how: [string, string][];
+            }) => Promise<void>;
+            flush: () => Promise<void>;
+            providerStates: Map<string, ProviderState>;
+            queue: {
+                html: string;
+                first: number;
+                failures: number;
+            }[];
+            register: (o?: {
+                url?: string;
+            }) => Promise<boolean>;
+        };
+    };
+};
+
+export { type MonitorApp, type MonitorJob, type MonitorOptions, type MonitorStore, createMonitor, vercelMonitor };

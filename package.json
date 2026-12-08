@@ -1,12 +1,13 @@
 {
   "name": "@demonbloodx2/watchtower",
-  "version": "0.2.0",
-  "description": "Tells you when your app breaks. Writes every error, crash and refused request to the logs and sends it to a Telegram chat, with repeats counted instead of repeated. No dependencies. Works in Next and in any Node app.",
+  "version": "0.4.0",
+  "description": "Tells you when your app breaks. Writes every error, crash and refused request to the logs and sends it to a Telegram chat, with repeats counted instead of repeated. Also sees when an app is down, a scheduled job stops, a provider is about to hurt customers, or a page is slow. No dependencies. Works in Next and in any Node app.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
   "files": [
-    "dist"
+    "dist",
+    "bin"
   ],
   "exports": {
     ".": {
@@ -20,6 +21,10 @@
     "./react": {
       "types": "./dist/react.d.ts",
       "import": "./dist/react.js"
+    },
+    "./monitor": {
+      "types": "./dist/monitor.d.ts",
+      "import": "./dist/monitor.js"
     }
   },
   "scripts": {
@@ -57,5 +62,8 @@
     "type": "git",
     "url": "git+https://github.com/iselldata/watchtower.git"
   },
-  "homepage": "https://github.com/iselldata/watchtower#readme"
+  "homepage": "https://github.com/iselldata/watchtower#readme",
+  "bin": {
+    "watchtower-monitor": "./bin/watchtower-monitor.mjs"
+  }
 }

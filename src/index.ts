@@ -3,7 +3,7 @@
 // [browser] a page crashed on somebody's phone. Nothing a customer typed goes in: only where it happened, the field that was
 // refused and the message. No dependencies, and nothing here needs Node, so it also runs on the edge.
 
-export type Kind = "error" | "rejected" | "browser";
+export type Kind = "error" | "rejected" | "browser" | "slow";
 
 export interface WatchtowerOptions {
   // Default: the TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables. Without both, nothing is sent and the logs still get everything.
@@ -19,21 +19,70 @@ export interface WatchtowerOptions {
   // caused it, so it can read the signed in person and the shop from the request. Each entry is a label and a value, shown in the
   // message in the order given ({ Shop: "Ama's Gadgets", Person: "Ama Mensah", Email: "ama@example.com" }). The first entry is the one the
   // problem is counted by when it repeats, so a person is named once and the others are listed as "also". It is given a second and a half,
-  // and when it fails or is slow the message goes out without it.
-  who?: () => Who | undefined | Promise<Who | undefined>;
+  // and when it fails or is slow the message goes out without it. A who given with one alert (extra.who) wins over this for that alert.
+  who?: () => WatchWho | undefined | Promise<WatchWho | undefined>;
   // Plain-words explanations of this app's own problems, looked at before the common ones in KNOWN.
   explain?: Explanation[];
+  // Pages and API routes slower than this are reported as a note (reportSlow, timed). Default 5000 (five seconds).
+  slowMs?: number;
+  // The same slow route is mentioned once, then counted, and mentioned again after this long. Default 30 minutes.
+  slowQuietMs?: number;
+  // When Telegram cannot be reached the alert is kept and tried again after each of these waits (ms). Default 30s, 1m, 2m, 5m, 10m.
+  retryMs?: number[];
+  // Where times in messages are shown ("14:00"). Default "UTC".
+  timeZone?: string;
+  // The address and secret of the outside monitor (watchtower-monitor), for checkIn and provider reports. Default: the
+  // WATCHTOWER_MONITOR_URL and WATCHTOWER_MONITOR_KEY environment variables. Without them those two do nothing outside this process.
+  monitorUrl?: string;
+  monitorKey?: string;
+  // The app's health address, which register() tells the monitor. Default: WATCHTOWER_HEALTH_URL, else https://<the app's production address>/api/health.
+  healthUrl?: string;
   // For tests: stands in for fetch when talking to Telegram.
   fetch?: typeof fetch;
 }
 
-export type Who = Record<string, string | undefined>;
+// A person an alert is about: short labelled text values, for example { Name, Role, Shop, Phone, WhatsApp, Email, Account, Open }.
+// In Telegram, Phone is a tap-to-call link, WhatsApp and Open are links and Email is a mailto link; everything else is plain text.
+// Each value is cut to 200 characters. Account (else Phone) is what tells one person from another when a failure repeats.
+export type WatchWho = Record<string, string | undefined>;
+export type Who = WatchWho;
+
+// What reportError accepts as its third argument. Anything else in it is written to the logs and never sent to Telegram.
+export type WatchExtra = Record<string, unknown> & {
+  // The person this alert is about. Wins over setWho for this alert.
+  who?: WatchWho;
+  // Several people hit by one failure, shown as a list (up to 10, then "and N more").
+  affected?: WatchWho[];
+  // Sets the Where block exactly. Whatever is left out is filled in from the report's `where`, the request and the stack.
+  where?: WatchPlace | string;
+};
+
+// Where it happened: the app, the page or screen, the feature or route, and the file and function in our code. Each is cut to 200 characters.
+export interface WatchPlace {
+  App?: string;
+  Page?: string;
+  Feature?: string;
+  Code?: string;
+}
+
+// What an alert says on its first line, so the owner knows at a glance whether to pick up the phone:
+//   stuck:   they could not do what they came to do, so reach out now (🔴)
+//   trouble: they hit a problem but can carry on, such as after a refresh; a short check-in helps (🟡)
+//   blip:    it passed by itself, such as a database hiccup; no call needed (🔵)
+//   info:    nothing for the person to do, such as a form turned away; for the record (🟢)
+// A trouble, blip or info that keeps happening (five times, or three people) is shown as "spreading" (🟠): fix the app first, then reach everyone listed.
+export type WatchStatus = "stuck" | "trouble" | "blip" | "info";
+
+// A provider check: fine, needs attention soon, or hurting customers now.
+export type ProviderState = "ok" | "warning" | "problem";
 
 // A problem put in plain words: what it means for the person it happened to, and what to do about it. A message that matches one of these
 // leads with those two lines, and the technical part follows underneath for whoever fixes it.
 export interface Explanation {
   match: RegExp;
   means: string;
+  // What it means for the person. Default "stuck". See WatchStatus.
+  status?: WatchStatus;
   todo?: string;
 }
 
@@ -41,26 +90,31 @@ export interface Explanation {
 export const KNOWN: Explanation[] = [
   {
     match: /removeChild|insertBefore|not a child of this node/i,
+    status: "trouble",
     means: "The page stopped because the phone's own translator, or an add-on, rewrote the words on it.",
     todo: "Ask them to switch off Translate (or open the page in another browser) and try again.",
   },
   {
     match: /ChunkLoadError|Loading chunk .* failed|dynamically imported module/i,
+    status: "trouble",
     means: "Their phone was holding an old copy of the app from before an update and could not load a part of the new one.",
     todo: "Ask them to refresh the page. Nothing is broken on our side.",
   },
   {
     match: /hydrat/i,
+    status: "trouble",
     means: "The page looked different when it reached their phone from how we sent it, often because of a translator or an add-on.",
     todo: "Ask them to refresh, or to switch off Translate, and try again.",
   },
   {
     match: /FormData|Unexpected end of form|body.*(aborted|cut off)|premature close/i,
+    status: "trouble",
     means: "Something they were sending was cut off on the way, usually a weak connection.",
     todo: "Ask them to try again, on better signal or Wi-Fi.",
   },
   {
     match: /MongoServerSelection|MongoNetwork|MongoTimeout|ECONNREFUSED|ETIMEDOUT|ENOTFOUND/i,
+    status: "blip",
     means: "The database did not answer for a moment.",
     todo: "It usually passes by itself. If it keeps coming, look at the database.",
   },
@@ -77,6 +131,206 @@ export interface Issue {
 }
 
 const cut = (text: unknown, max: number) => String(text ?? "").slice(0, max);
+const MAX_VALUE = 200;
+const MAX_LABEL = 40;
+const MAX_FIELDS = 12;
+const MAX_LISTED = 10;
+const MAX_MESSAGE = 3800;
+
+// What Telegram is told is HTML, so anything a person or a failure can put in a value is escaped before it is placed in the message.
+const esc = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const attr = (text: string) => esc(text).replace(/"/g, "&quot;");
+const link = (href: string, text: string) => `<a href="${attr(href)}">${esc(text)}</a>`;
+const plainOf = (html: string) => html.replace(/<[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+
+// Anything that is not short text is dropped, so a who can only ever carry labelled words.
+function cleanWho(raw: unknown): WatchWho | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: WatchWho = {};
+  let count = 0;
+  try {
+    for (const [key, v] of Object.entries(raw)) {
+      if (count >= MAX_FIELDS) break;
+      if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") continue;
+      const label = key.slice(0, MAX_LABEL).trim();
+      const value = String(v).slice(0, MAX_VALUE).trim();
+      if (!label || !value || label === "__proto__") continue;
+      out[label] = value;
+      count += 1;
+    }
+  } catch {
+    // A who that cannot be read is no who.
+  }
+  return count ? out : undefined;
+}
+
+const PLACE_KEYS = ["App", "Page", "Feature", "Code"] as const;
+function cleanPlace(raw: unknown): WatchPlace | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: WatchPlace = {};
+  try {
+    for (const [key, v] of Object.entries(raw)) {
+      const name = PLACE_KEYS.find((k) => k.toLowerCase() === key.toLowerCase());
+      if (!name || (typeof v !== "string" && typeof v !== "number")) continue;
+      const value = String(v).slice(0, MAX_VALUE).trim();
+      if (value) out[name] = value;
+    }
+  } catch {
+    // A place that cannot be read is no place.
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+// The first line of the stack that is in our own code, as "function in file:line". Frames from node_modules and from Node itself are skipped.
+function codeOf(stack: unknown): string | undefined {
+  const cwd = typeof process !== "undefined" && typeof process.cwd === "function" ? process.cwd() : "";
+  for (const raw of String(stack ?? "").split("\n").slice(1)) {
+    if (/node_modules|node:|\(native\)|<anonymous>$/.test(raw)) continue;
+    const m = raw.match(/^\s*at\s+(?:(.*?)\s+\()?(.*?):(\d+):\d+\)?\s*$/) ?? raw.match(/^\s*(.*?)@(.*?):(\d+):\d+\s*$/);
+    if (!m) continue;
+    const where = (m[2] ?? "").replace(/^file:\/\//, "").replace(cwd && cwd !== "/" ? `${cwd}/` : "\0", "");
+    const fn = (m[1] || "").trim();
+    return cut(`${fn ? `${fn} in ` : ""}${where}:${m[3]}`, MAX_VALUE);
+  }
+  return undefined;
+}
+
+const pick = (who: WatchWho, label: string) => Object.entries(who).find(([k]) => k.toLowerCase() === label)?.[1];
+
+// One person is told from another by Account, else Phone. A who with neither has no identity and is only listed by its first two values.
+function idOf(who: WatchWho): string | undefined {
+  const account = pick(who, "account");
+  if (account) return `a:${account.toLowerCase()}`;
+  const phone = pick(who, "phone");
+  if (phone) return `p:${phone.replace(/\D/g, "") || phone.toLowerCase()}`;
+  return undefined;
+}
+
+// A value that is a way to reach the person becomes a tappable link, when it looks right; otherwise it is plain text.
+function reach(label: string, value: string): string | undefined {
+  const name = label.toLowerCase();
+  const digits = value.replace(/[^\d+]/g, "").replace(/(?!^)\+/g, "");
+  const web = /^https?:\/\/[^\s<>"]+$/i.test(value);
+  if (name === "phone" && /\d{5,}/.test(digits)) return link(`tel:${digits}`, value);
+  if (name === "whatsapp") {
+    if (web) return link(value, value);
+    if (/\d{5,}/.test(digits)) return link(`https://wa.me/${digits.replace("+", "")}`, value);
+  }
+  if (name === "open" && web) return link(value, value);
+  if (name === "email" && /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/.test(value)) return link(`mailto:${value}`, value);
+  return undefined;
+}
+
+const whoLines = (who: WatchWho) => Object.entries(who).filter(([, v]) => !!v).map(([k, v]) => `${esc(k)}: ${reach(k, v as string) ?? esc(v as string)}`);
+
+export const LEVEL: Record<WatchStatus, string> = {
+  stuck: "🔴 STUCK, reach out now",
+  trouble: "🟡 HAD TROUBLE, check in with them",
+  blip: "🔵 BLIP, passed, no call needed",
+  info: "🟢 FOR INFO, nothing to do",
+};
+
+// "30s", "5m", "1h", "2d", or a number of milliseconds.
+export function parseDuration(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  const m = String(value ?? "").trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$/i);
+  if (!m) return fallback;
+  const unit = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[(m[2] ?? "ms").toLowerCase() as "ms"];
+  return Math.round(Number(m[1]) * unit) || fallback;
+}
+
+// "12 minutes", "1 hour 5 minutes", "2 days 3 hours".
+export function formatDuration(ms: number): string {
+  const minutes = Math.max(0, Math.round(ms / 60_000));
+  if (minutes < 1) return "less than a minute";
+  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  if (minutes < 60) return plural(minutes, "minute");
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 ? `${plural(hours, "hour")} ${plural(minutes % 60, "minute")}` : plural(hours, "hour");
+  const days = Math.floor(hours / 24);
+  return hours % 24 ? `${plural(days, "day")} ${plural(hours % 24, "hour")}` : plural(days, "day");
+}
+
+// "14:00" for today, "8 Dec 14:00" for another day.
+export function clock(ms: number, timeZone = "UTC", now = Date.now()): string {
+  try {
+    const f = (o: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat("en-GB", { timeZone, ...o });
+    const time = f({ hour: "2-digit", minute: "2-digit", hour12: false }).format(ms);
+    const day = f({ year: "numeric", month: "numeric", day: "numeric" });
+    return day.format(ms) === day.format(now) ? time : `${f({ day: "numeric", month: "short" }).format(ms)} ${time}`;
+  } catch {
+    return new Date(ms).toISOString().slice(11, 16);
+  }
+}
+
+const seconds = (ms: number) => `${(ms / 1000).toFixed(ms >= 10_000 ? 0 : 1)} s`;
+const row = (label: string, value: string) => `${label}: ${esc(value)}`;
+
+// The Who block, then the people listed under it, kept to a size that leaves room for the rest of the message. Whoever does not fit is
+// counted ("and N more"), never dropped silently.
+function peopleRows(o: { who?: WatchWho; everyone?: string; affected?: WatchWho[]; pending?: WatchWho[]; more?: number }): string[] {
+  let listRoom = 1500;
+  const block = (list: WatchWho[], more: number, title: string): string[] => {
+    const shown: string[] = [];
+    for (const w of list.slice(0, MAX_LISTED)) {
+      const lines: string[] = [];
+      for (const l of whoLines(w)) {
+        if (l.length + 1 > listRoom) break;
+        lines.push(l);
+        listRoom -= l.length + 1;
+      }
+      if (!lines.length) break;
+      shown.push(lines.join("\n"));
+      listRoom -= 1;
+    }
+    const total = list.length + more;
+    const left = total - shown.length;
+    return total ? [`${title} (${total}):`, ...(shown.length ? [shown.join("\n\n")] : []), left > 0 ? `and ${left} more` : ""] : [];
+  };
+  const whoRows: string[] = [];
+  if (o.who) {
+    let whoRoom = 1200;
+    const lines: string[] = [];
+    for (const l of whoLines(o.who)) {
+      if (lines.length && whoRoom < l.length) break;
+      lines.push(l);
+      whoRoom -= l.length + 1;
+    }
+    whoRows.push("Who:", ...lines);
+  }
+  return [...(whoRows.length ? whoRows : ["Who:", o.everyone ? esc(o.everyone) : "Not known"]), ...block(o.affected ?? [], 0, "Affected"), ...block(o.pending ?? [], o.more ?? 0, "Also affected")];
+}
+
+function placeRows(o: { app: string; page?: string; others?: string[]; feature?: string; code?: string }): string[] {
+  const others = o.others ?? [];
+  return [
+    "Where:",
+    row("App", o.app),
+    `Page: ${o.page ? esc(o.page) : "not known"}`,
+    others.length ? `Also seen on: ${esc(others.slice(0, MAX_LISTED).join(", "))}${others.length > MAX_LISTED ? ` and ${others.length - MAX_LISTED} more` : ""}` : "",
+    `Feature: ${o.feature ? esc(o.feature) : "not known"}`,
+    `Code: ${o.code ? esc(o.code) : "not known"}`,
+  ];
+}
+
+// One message is at most 3800 characters: the technical part gives way first, then the last lines.
+function fit(rows: string[], stack?: unknown): string {
+  const head = rows.filter(Boolean);
+  while (head.join("\n").length > MAX_MESSAGE && head.length > 3) head.pop();
+  let tail = "";
+  if (stack) {
+    const space = MAX_MESSAGE - head.join("\n").length - 2;
+    for (let n = 900; n >= 40; n = Math.floor(n * 0.8)) {
+      const text = esc(cut(stack, n));
+      if (text.length <= space) {
+        tail = `\n\n${text}`;
+        break;
+      }
+    }
+  }
+  return head.join("\n") + tail;
+}
+
 const env = (name: string): string | undefined => (typeof process !== "undefined" ? process.env?.[name] : undefined);
 
 export function createWatchtower(options: WatchtowerOptions = {}) {
@@ -87,39 +341,79 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
   const send = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
   const app = () => options.app ?? env("VERCEL_PROJECT_PRODUCTION_URL") ?? env("VERCEL_URL") ?? "local";
 
-  // Each server keeps its own count, which is enough to stop one bug on a busy shop being a flood.
-  const seen = new Map<string, { sentAt: number; held: number; people: string[] }>();
+  // Each server keeps its own count, which is enough to stop one bug on a busy shop being a flood. For each problem it also keeps who it
+  // happened to: the people already named in a message (shown), and those not named yet because their repeat was held back (pending).
+  type Seen = { sentAt: number; held: number; shown: Set<string>; pending: Map<string, WatchWho>; more: number; legacy: string[]; pages: string[]; max: number };
+  type Person = { who: WatchWho; id?: string; text: string };
+  const seen = new Map<string, Seen>();
   let whoFn = options.who;
   let windowStart = 0;
   let sentInWindow = 0;
 
-  // Who it happened to, in one short text, so a repeat can name the others it also happened to.
-  const person = (who: Who | undefined) => {
-    if (!who) return "";
-    const entries = Object.values(who).filter((v): v is string => !!v);
-    return entries.slice(0, 2).join(", ");
-  };
+  // Who it happened to, in one short text, for a person with no account or phone to be told apart by.
+  const textOf = (who: WatchWho) => Object.values(who).filter((v): v is string => !!v).slice(0, 2).join(", ");
 
-  function allowed(key: string, who?: string): { send: boolean; held: number; people: string[] } {
+  function room(): boolean {
     const now = Date.now();
-    const before = seen.get(key);
-    if (before && now - before.sentAt < quietMs) {
-      before.held += 1;
-      if (who && !before.people.includes(who) && before.people.length < 6) before.people.push(who);
-      return { send: false, held: 0, people: [] };
-    }
     if (now - windowStart > 60_000) {
       windowStart = now;
       sentInWindow = 0;
     }
-    if (sentInWindow >= perMinute) {
-      if (before) before.held += 1;
-      return { send: false, held: 0, people: [] };
-    }
+    if (sentInWindow >= perMinute) return false;
     sentInWindow += 1;
-    const held = before?.held ?? 0;
-    const people = before?.people ?? [];
-    seen.set(key, { sentAt: now, held: 0, people: [] });
+    return true;
+  }
+
+  type Turn = { send: boolean; again: boolean; held: number; pending: WatchWho[]; more: number; legacy: string[]; pages: string[]; max: number };
+  const none: Turn = { send: false, again: false, held: 0, pending: [], more: 0, legacy: [], pages: [], max: 0 };
+
+  // Held back: counted, and anyone not yet named is kept so the next message can name them.
+  function hold(entry: Seen, persons: Person[], page?: string, ms = 0) {
+    entry.held += 1;
+    stats.counted += 1;
+    entry.max = Math.max(entry.max, ms);
+    if (page && !entry.pages.includes(page) && entry.pages.length < 100) entry.pages.push(page);
+    for (const p of persons) {
+      if (p.id) {
+        if (entry.shown.has(p.id) || entry.pending.has(p.id)) continue;
+        if (entry.pending.size < 200) entry.pending.set(p.id, p.who);
+        else entry.more += 1;
+      } else if (p.text && !entry.legacy.includes(p.text) && entry.legacy.length < 6) entry.legacy.push(p.text);
+    }
+  }
+
+  function allowed(key: string, persons: Person[], page?: string, o: { ms?: number; immediate?: boolean; quiet?: number } = {}): Turn {
+    const now = Date.now();
+    const ms = o.ms ?? 0;
+    const before = seen.get(key);
+    const ids = new Set(persons.flatMap((p) => (p.id ? [p.id] : [])));
+    const take = (entry: Seen, again: boolean): Turn => {
+      const turn: Turn = { send: true, again, held: entry.held, pending: [...entry.pending].filter(([id]) => !ids.has(id)).map(([, who]) => who), more: entry.more, legacy: entry.legacy, pages: [...new Set([...(page ? [page] : []), ...entry.pages])], max: Math.max(entry.max, ms) };
+      return turn;
+    };
+    if (before && now - before.sentAt < (o.quiet ?? quietMs)) {
+      // The same failure again. Somebody not named yet is never counted away: they are sent at once, as a repeat from a new person.
+      const fresh = o.immediate !== false && persons.some((p) => p.id && !before.shown.has(p.id));
+      if (fresh && room()) {
+        const turn = take(before, true);
+        before.held = 0;
+        before.pending = new Map();
+        before.more = 0;
+        before.legacy = [];
+        before.pages = page ? [page] : [];
+        before.max = ms;
+        for (const id of ids) before.shown.add(id);
+        return turn;
+      }
+      hold(before, persons, page, ms);
+      return none;
+    }
+    if (!room()) {
+      if (before) hold(before, persons, page, ms);
+      return none;
+    }
+    const turn = take(before ?? { sentAt: 0, held: 0, shown: new Set(), pending: new Map(), more: 0, legacy: [], pages: [], max: 0 }, false);
+    seen.set(key, { sentAt: now, held: 0, shown: ids, pending: new Map(), more: 0, legacy: [], pages: page ? [page] : [], max: ms });
     // The list of what has been seen does not grow without end.
     if (seen.size > 200) {
       for (const k of seen.keys()) {
@@ -127,33 +421,104 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
         if (seen.size <= 100) break;
       }
     }
-    return { send: true, held, people };
+    return turn;
   }
 
-  async function resolveWho(): Promise<Who | undefined> {
+  async function resolveWho(): Promise<WatchWho | undefined> {
     if (!whoFn) return undefined;
     try {
-      return await Promise.race([Promise.resolve(whoFn()), new Promise<undefined>((done) => setTimeout(() => done(undefined), 1500))]);
+      return cleanWho(await Promise.race([Promise.resolve(whoFn()), new Promise<undefined>((done) => setTimeout(() => done(undefined), 1500))]));
     } catch {
       return undefined;
     }
   }
 
-  // Sent after the answer has gone, where the host lets work carry on past it, so nobody waits on Telegram. A failure is only logged.
-  async function post(text: string) {
+  // What has happened since the last digest, so the daily line proves Watchtower works and shows what it could not deliver.
+  const stats = { sent: 0, counted: 0, late: 0, failed: 0, slow: 0, providers: 0, since: Date.now() };
+  const tz = () => options.timeZone ?? "UTC";
+  const retryMs = options.retryMs ?? [30_000, 60_000, 120_000, 300_000, 600_000];
+  type Queued = { html: string; first: number; failures: number };
+  const queue: Queued[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  // One try at Telegram. The message is HTML so a phone number can be tapped; if Telegram refuses it, the same words go again as plain
+  // text, which still reaches the owner (Telegram makes phone numbers in plain text tappable too). `retry` says whether trying again can help.
+  async function deliver(html: string): Promise<{ ok: boolean; retry: boolean; why: string }> {
     const t = token();
     const c = chat();
-    if (!t || !c) return;
+    const attempt = async (text: string, parse: boolean) => {
+      try {
+        const res = await send(`https://api.telegram.org/bot${t}/sendMessage`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chat_id: c, text, ...(parse ? { parse_mode: "HTML" } : {}), disable_web_page_preview: true }),
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!(res && res.ok === false)) return { ok: true, retry: false, why: "", threw: false };
+        return { ok: false, retry: res.status >= 500 || res.status === 429, why: `Telegram answered ${res.status}`, threw: false };
+      } catch (e) {
+        return { ok: false, retry: true, why: `could not reach Telegram (${cut((e as Error)?.name ?? e, 60)})`, threw: true };
+      }
+    };
+    const first = await attempt(html, true);
+    if (first.ok || first.threw) return first;
+    return attempt(plainOf(html).slice(0, 4000), false);
+  }
+
+  // An alert that could not be delivered is never lost quietly: it is written to the logs (search for [undelivered]) with its whole text,
+  // kept, and tried again after each wait in retryMs. Where the host freezes the server between requests the timer may not fire, so the
+  // next message that does get through also sends whatever is waiting.
+  function lose(html: string, r: { retry: boolean; why: string }, first: number, failures: number) {
+    const willRetry = r.retry && failures <= retryMs.length;
     try {
-      await send(`https://api.telegram.org/bot${t}/sendMessage`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_id: c, text: text.slice(0, 3800), disable_web_page_preview: true }),
-        signal: AbortSignal.timeout(4000),
-      });
+      console.error(`[undelivered] ${JSON.stringify({ why: r.why, attempt: failures, willRetry, firstTried: new Date(first).toISOString(), alert: plainOf(html).slice(0, 1500) })}`);
     } catch {
-      console.warn("[telegram] could not send");
+      // A log that cannot be written is not worth a crash.
     }
+    if (!willRetry) {
+      stats.failed += 1;
+      return;
+    }
+    if (queue.length >= 50) {
+      queue.shift();
+      stats.failed += 1;
+    }
+    queue.push({ html, first, failures });
+    schedule();
+  }
+
+  function schedule() {
+    if (timer || !queue.length) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      void drain();
+    }, retryMs[Math.min((queue[0]?.failures ?? 1) - 1, retryMs.length - 1)] ?? 30_000);
+    (timer as { unref?: () => void }).unref?.();
+  }
+
+  async function drain() {
+    if (timer) clearTimeout(timer);
+    timer = undefined;
+    for (const q of queue.splice(0, queue.length)) {
+      const cut1 = q.html.indexOf("\n");
+      const note = `Delayed: first tried at ${clock(q.first, tz())}`;
+      const r = await deliver(cut1 < 0 ? `${q.html}\n${note}` : `${q.html.slice(0, cut1)}\n${note}${q.html.slice(cut1)}`);
+      if (r.ok) {
+        stats.sent += 1;
+        stats.late += 1;
+      } else lose(q.html, r, q.first, q.failures + 1);
+    }
+  }
+
+  // Sent after the answer has gone, where the host lets work carry on past it, so nobody waits on Telegram.
+  async function post(html: string) {
+    if (!token() || !chat()) return;
+    const first = Date.now();
+    const r = await deliver(html);
+    if (r.ok) {
+      stats.sent += 1;
+      if (queue.length) await drain();
+    } else lose(html, r, first, 1);
   }
 
   function keepAlive(work: Promise<unknown>) {
@@ -162,56 +527,118 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     context?.get?.()?.waitUntil?.(work);
   }
 
-  function tell(kind: Kind, fields: Record<string, unknown>) {
+  // `fields` is only what this module itself knows about the problem; the caller's own extra fields never reach here.
+  function tell(kind: Kind, fields: Record<string, unknown>, people: { who?: WatchWho; affected?: WatchWho[]; place?: WatchPlace } = {}) {
     if (!token() || !chat()) return;
     // Started at once, inside the request that caused the problem, so who() can still read that request.
     const work = (async () => {
-      const who = await resolveWho();
-      // A crash is the same problem wherever it surfaced (the route that failed, the log line that mentioned it), so it is counted by its
-      // message; a refused request is told apart by the route and the fields.
-      const key = (kind === "rejected" ? `${kind}|${cut(fields.where, 80)}|${JSON.stringify(fields.issues ?? "")}` : `${kind}|${cut(fields.message, 120)}`).slice(0, 300);
-      const turn = allowed(key, person(who));
-      if (!turn.send) return;
-      const label = kind === "error" ? "ERROR on the server" : kind === "browser" ? "CRASH on a phone or browser" : "REFUSED a request";
-      const vercelEnv = env("VERCEL_ENV");
-      const sha = env("VERCEL_GIT_COMMIT_SHA");
-      // What it means and what to do come first, in plain words, then who to reach, then the technical part.
-      const known = [...(options.explain ?? []), ...KNOWN].find((e) => e.match.test(`${fields.message ?? ""} ${fields.stack ?? ""}`));
-      const plain = kind === "rejected"
-        ? ["What it means: A request was turned away because a box was empty or not filled in the way we need.", "What to do: Nothing yet. If the same one keeps coming, that form is probably unclear and should be made simpler."]
-        : known
-        ? [`What it means: ${known.means}`, known.todo ? `What to do: ${known.todo}` : ""]
-        : ["What it means: Not one we know yet.", "What to do: Send this whole message to whoever builds the app."];
-      const rows = [
-        label,
-        `${app()}${vercelEnv ? ` (${vercelEnv})` : ""}${sha ? ` ${sha.slice(0, 7)}` : ""}`,
-        ...plain,
-        ...(who ? Object.entries(who).filter(([, v]) => !!v).map(([k, v]) => `${k}: ${cut(v, 200)}`) : []),
-        `Where: ${cut(fields.where, 200)}`,
-        fields.message ? `Message: ${cut(fields.message, 400)}` : "",
-        Array.isArray(fields.issues) ? `Fields: ${(fields.issues as { field: string; message: string }[]).map((i) => `${i.field}: ${i.message}`).join("; ")}` : "",
-        fields.digest ? `Digest: ${fields.digest}` : "",
-        fields.userAgent ? `Device: ${fields.userAgent}` : "",
-        turn.held > 0 ? `Also happened ${turn.held} more time${turn.held === 1 ? "" : "s"} since the last message${turn.people.length ? `, to: ${turn.people.join(" | ")}` : ""}.` : "",
-        fields.stack ? `\n${cut(fields.stack, 900)}` : "",
-      ].filter(Boolean);
-      await post(rows.join("\n"));
+      try {
+        const who = people.who ?? (await resolveWho());
+        const affected = people.affected ?? [];
+        const persons: Person[] = [];
+        for (const w of [who, ...affected]) {
+          if (!w) continue;
+          const id = idOf(w);
+          if (id && persons.some((p) => p.id === id)) continue;
+          persons.push({ who: w, id, text: textOf(w) });
+        }
+        // A crash is the same problem wherever it surfaced (the route that failed, the log line that mentioned it), so it is counted by its
+        // message; a refused request is told apart by the route and the fields.
+        const key = (kind === "rejected" ? `${kind}|${cut(fields.where, 80)}|${JSON.stringify(fields.issues ?? "")}` : kind === "slow" ? `slow|${cut(fields.where, 120)}` : `${kind}|${cut(fields.message, 120)}`).slice(0, 300);
+        // Where it happened: what the caller set exactly, else worked out from the report and the request.
+        const where = cut(fields.where, 200);
+        const set = people.place ?? {};
+        const found = (kind === "browser" || where.startsWith("/")) && where ? where : cut(fields.page, 200);
+        const page = set.Page ?? (found || undefined);
+        const turn = allowed(key, persons, page, kind === "slow" ? { ms: Number(fields.ms), immediate: false, quiet: options.slowQuietMs ?? 30 * 60_000 } : {});
+        if (!turn.send) return;
+        const label = kind === "error" ? "ERROR on the server" : kind === "browser" ? "CRASH on a phone or browser" : kind === "slow" ? "SLOW page or route" : "REFUSED a request";
+        const vercelEnv = env("VERCEL_ENV");
+        const sha = env("VERCEL_GIT_COMMIT_SHA");
+        // What it means and what to do come first, in plain words, then who to reach, then the technical part.
+        const known = [...(options.explain ?? []), ...KNOWN].find((e) => e.match.test(`${fields.message ?? ""} ${fields.stack ?? ""}`));
+        const plain = kind === "slow"
+          ? ["What it means: It worked, but slowly. People wait, and some give up and leave.", "What to do: Look at that page or route (a slow database search is the usual reason). Not urgent unless it keeps happening."]
+          : kind === "rejected"
+          ? ["What it means: A request was turned away because a box was empty or not filled in the way we need.", "What to do: Nothing yet. If the same one keeps coming, that form is probably unclear and should be made simpler."]
+          : known
+          ? [`What it means: ${known.means}`, known.todo ? `What to do: ${known.todo}` : ""]
+          : ["What it means: Not one we know yet.", "What to do: Send this whole message to whoever builds the app."];
+
+        const peopleTotal = persons.length + turn.pending.length + turn.more;
+        const times = 1 + turn.held;
+        const keepsGoing = turn.held >= 5 || peopleTotal >= 3;
+        const base: WatchStatus = kind === "rejected" ? "info" : known?.status ?? "stuck";
+        const status = base !== "stuck" && keepsGoing ? "🟠 SPREADING, fix it, then reach everyone listed" : kind === "slow" ? "🟡 SLOW, a note" : LEVEL[base];
+        const others = turn.pages.filter((x) => x !== page);
+        const code = set.Code ?? codeOf(fields.stack);
+        const doing = kind === "browser" ? `Using the page ${page ?? "(not known)"}` : kind === "rejected" ? `Sending a form to ${where}` : kind === "slow" ? `Waiting for ${set.Feature ?? where}` : `Running ${set.Feature ?? where}`;
+        const saw = kind === "browser" ? "The page stopped or showed the error screen" : kind === "rejected" ? "The form was turned away" : kind === "slow" ? "It loaded, but slowly" : "The action did not go through";
+        const cause = kind === "slow"
+          ? `Took ${seconds(Number(fields.ms))} (limit ${seconds(Number(fields.limitMs))})${turn.max > Number(fields.ms) ? `, slowest so far ${seconds(turn.max)}` : ""}`
+          : fields.message ? cut(fields.message, 400) : "";
+        const howRows = [
+          "How:",
+          row("Doing", doing),
+          row("Saw", saw),
+          cause ? row("Cause", cause) : "",
+          Array.isArray(fields.issues) ? row("Fields", (fields.issues as { field: string; message: string }[]).map((i) => `${i.field}: ${i.message}`).join("; ")) : "",
+          fields.digest ? row("Digest", String(fields.digest)) : "",
+          fields.userAgent ? row("Device", String(fields.userAgent)) : "",
+          `How many: ${times === 1 ? "once" : `${times} times since the last message`}${peopleTotal > 1 ? `, ${peopleTotal} people` : peopleTotal === 1 ? ", 1 person" : ""}`,
+        ];
+        const heldLine = turn.held > 0
+          ? `Also happened ${turn.held} more time${turn.held === 1 ? "" : "s"} since the last message${turn.legacy.length ? `, to: ${esc(turn.legacy.join(" | "))}` : ""}.`
+          : "";
+        await post(fit([
+          `<b>${esc(app())}</b> · ${status}`,
+          label,
+          turn.again ? "Same problem again, to someone new." : "",
+          ...plain.map(esc),
+          ...peopleRows({ who, affected, pending: turn.pending, more: turn.more }),
+          ...placeRows({ app: set.App ?? `${app()}${vercelEnv ? ` (${vercelEnv})` : ""}${sha ? ` ${sha.slice(0, 7)}` : ""}`, page, others, feature: set.Feature ?? (where || undefined), code }),
+          ...howRows,
+          heldLine,
+        ], fields.stack));
+      } catch {
+        // Reporting must never throw.
+      }
     })();
     keepAlive(work);
     void work;
   }
 
-  function line(kind: Kind, fields: Record<string, unknown>) {
-    const out = `[${kind}] ${JSON.stringify(fields)}`;
-    if (kind === "rejected") console.warn(out);
-    else console.error(out);
-    tell(kind, fields);
+  function line(kind: Kind, fields: Record<string, unknown>, people?: { who?: WatchWho; affected?: WatchWho[]; place?: WatchPlace }, told: Record<string, unknown> = fields) {
+    let out: string;
+    try {
+      out = `[${kind}] ${JSON.stringify(fields)}`;
+    } catch {
+      out = `[${kind}] ${JSON.stringify({ ...told, note: "some extra details could not be written" })}`;
+    }
+    try {
+      if (kind === "rejected" || kind === "slow") console.warn(out);
+      else console.error(out);
+    } catch {
+      // A log that cannot be written is not worth a crash.
+    }
+    tell(kind, told, people);
   }
 
-  // Something unexpected threw. `where` says which route or page.
-  function reportError(where: string, error: unknown, extra: Record<string, unknown> = {}) {
-    const e = error instanceof Error ? error : new Error(cut(error, 300));
-    line("error", { where, name: e.name, message: cut(e.message, 400), digest: (error as { digest?: string } | null)?.digest, stack: cut(e.stack, 1200), ...extra });
+  // Something unexpected threw. `where` says which route or page. `extra` is written to the logs, except `who` (the person it happened to)
+  // and `affected` (a list of people), which are also shown in Telegram so the owner can reach out. Nothing else in `extra` is sent.
+  function reportError(where: string, error: unknown, extra: WatchExtra = {}) {
+    try {
+      const e = error instanceof Error ? error : new Error(cut(error, 300));
+      const { who, affected, where: placeRaw, ...rest } = (extra && typeof extra === "object" ? extra : {}) as WatchExtra;
+      const mine = cleanWho(who);
+      const place = cleanPlace(placeRaw);
+      if (placeRaw !== undefined && !place && typeof placeRaw === "string") (rest as Record<string, unknown>).where = placeRaw;
+      const others = Array.isArray(affected) ? affected.slice(0, 200).map(cleanWho).filter((w): w is WatchWho => !!w) : [];
+      const base = { where, name: e.name, message: cut(e.message, 400), digest: (error as { digest?: string } | null)?.digest, stack: cut(e.stack, 1200) };
+      line("error", { ...base, ...rest, ...(mine ? { who: mine } : {}), ...(others.length ? { affected: others } : {}), ...(place ? { place } : {}) }, { who: mine, affected: others, place }, base);
+    } catch {
+      // Reporting must never throw.
+    }
   }
 
   // A request was refused because what it carried did not pass. Only the field names and messages are written, never the values.
@@ -245,13 +672,17 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     const given = new URL(request.url).searchParams.get("test");
     if (!token() || !c) return new Response("Telegram is not set up here: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are missing.", { status: 200 });
     if (given !== c) return new Response(null, { status: 404 });
-    await post(`Test message from ${app()}. If you can read this, errors will reach you here.`);
+    await post(`Test message from ${esc(app())}. If you can read this, errors will reach you here.`);
     return new Response("Sent. Look in Telegram.", { status: 200 });
   }
 
   // Next's onRequestError hook: export it from instrumentation.ts and every unexpected server error is reported with its route.
   function onRequestError(error: unknown, request: { path: string; method: string }, context: { routerKind?: string; routePath?: string; routeType?: string }) {
-    reportError(`${request.method} ${context.routePath ?? request.path}`, error, { routeType: context.routeType, routerKind: context.routerKind });
+    try {
+      reportError(`${request.method} ${context.routePath ?? request.path}`, error, { routeType: context.routeType, routerKind: context.routerKind, where: { Page: request.path } });
+    } catch {
+      // Reporting must never throw.
+    }
   }
 
   // Many routes catch their own errors, log them with console.error and answer 500, which Next counts as handled, so onRequestError never
@@ -261,11 +692,12 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
   function watchConsole() {
     if (watching) return;
     watching = true;
+    keepAlive(register());
     const original = console.error.bind(console);
     console.error = (...args: unknown[]) => {
       original(...args);
       try {
-        if (typeof args[0] === "string" && /^\[(error|rejected|browser|telegram)\]/.test(args[0])) return;
+        if (typeof args[0] === "string" && /^\[(error|rejected|browser|slow|telegram|undelivered|health|checkin)\]/.test(args[0])) return;
         const error = args.find((a) => a instanceof Error);
         if (!error) return;
         const label = typeof args[0] === "string" ? args[0].replace(/[\s:]+$/, "") : "logged error";
@@ -281,9 +713,236 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     whoFn = fn;
   }
 
-  return { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho };
+  // ---- Phase 2: seeing everything, not only thrown errors -------------------------------------------------------------------------
+
+  // An alert that is not an error: the same three blocks (Who, Where, How) and a status first, written by the caller. Used by the outside
+  // monitor and the provider reports. `project` names the app it is about, when that is not this one.
+  function announce(o: { project?: string; status: string; label: string; means: string; todo?: string; who?: WatchWho; everyone?: string; place?: { app?: string; page?: string; feature?: string; code?: string }; how: [string, string][] }): Promise<void> {
+    const project = o.project ?? app();
+    const work = (async () => {
+      try {
+        await post(fit([
+          `<b>${esc(project)}</b> · ${o.status}`,
+          o.label,
+          `What it means: ${esc(o.means)}`,
+          o.todo ? `What to do: ${esc(o.todo)}` : "",
+          ...peopleRows({ who: o.who, everyone: o.everyone }),
+          ...placeRows({ app: o.place?.app ?? project, page: o.place?.page, feature: o.place?.feature, code: o.place?.code }),
+          "How:",
+          ...o.how.map(([k, v]) => row(k, v)),
+        ]));
+      } catch {
+        // Reporting must never throw.
+      }
+    })();
+    keepAlive(work);
+    return work;
+  }
+
+  // The daily line that proves Watchtower works: what it sent, counted instead of sent, delivered late and could not deliver since the last
+  // one, with any rows the caller adds (the monitor adds which apps are up). Call it once a day from a scheduled job.
+  async function sendDigest(rows: string[] = []): Promise<void> {
+    try {
+      const span = formatDuration(Date.now() - stats.since);
+      const snapshot = { ...stats };
+      stats.sent = stats.counted = stats.late = stats.failed = stats.slow = stats.providers = 0;
+      stats.since = Date.now();
+      await post(fit([
+        `<b>${esc(app())}</b> · 🟢 ALIVE`,
+        "Watchtower is alive",
+        `What it means: Watchtower is running and reached Telegram. This is the daily proof. Since the last one (${esc(span)} ago):`,
+        row("Alerts sent", String(snapshot.sent)),
+        row("Repeats counted instead of sent", String(snapshot.counted)),
+        row("Slow notes", String(snapshot.slow)),
+        row("Provider changes", String(snapshot.providers)),
+        row("Delivered late, after a retry", String(snapshot.late)),
+        snapshot.failed ? `❗ Could not be delivered: ${snapshot.failed} (see the logs, search [undelivered])` : row("Could not be delivered", "0"),
+        ...rows.map(esc),
+      ]));
+    } catch {
+      // Reporting must never throw.
+    }
+  }
+
+  // Slow is broken too. A page or API route that took longer than the limit (slowMs, default five seconds) is reported as a note, grouped by
+  // route: the first is sent, the rest are counted with the people they happened to, and the next note says how many and how slow.
+  function reportSlow(route: string, ms: number, extra: { who?: WatchWho; affected?: WatchWho[]; page?: string; limitMs?: number; where?: WatchPlace } = {}) {
+    try {
+      const limit = extra?.limitMs ?? options.slowMs ?? 5000;
+      if (!(ms > limit)) return;
+      const mine = cleanWho(extra?.who);
+      const others = Array.isArray(extra?.affected) ? extra.affected.slice(0, 200).map(cleanWho).filter((w): w is WatchWho => !!w) : [];
+      const place = cleanPlace(extra?.where);
+      const fields = { where: cut(route, 200), ms: Math.round(ms), limitMs: limit, page: cut(extra?.page, 200) || undefined };
+      stats.slow += 1;
+      line("slow", { ...fields, ...(mine ? { who: mine } : {}), ...(others.length ? { affected: others } : {}) }, { who: mine, affected: others, place }, fields);
+    } catch {
+      // Reporting must never throw.
+    }
+  }
+
+  // Runs `fn`, and reports the route as slow if it took longer than the limit. What `fn` returns or throws is passed on untouched.
+  async function timed<T>(route: string, fn: () => T | Promise<T>, extra?: Parameters<typeof reportSlow>[2]): Promise<T> {
+    const start = Date.now();
+    try {
+      return await fn();
+    } finally {
+      reportSlow(route, Date.now() - start, extra);
+    }
+  }
+
+  // Wraps a route handler: export const GET = timedHandler("GET /api/orders", async (request) => { ... });
+  function timedHandler<A extends unknown[], R>(route: string, handler: (...args: A) => R | Promise<R>, extra?: Parameters<typeof reportSlow>[2]) {
+    return (...args: A): Promise<R> => timed(route, () => handler(...args), extra);
+  }
+
+  // An app's /api/health: answers fast (each check has two seconds, and they run together) and says whether the database and anything else
+  // it depends on answered. 200 when all did, 503 when one did not. The outside monitor opens this address every five minutes.
+  //   export const GET = healthCheck({ database: () => db.command({ ping: 1 }) });
+  function healthCheck(checks: Record<string, () => unknown> = {}, o: { timeoutMs?: number } = {}) {
+    return async (_request?: Request): Promise<Response> => {
+      const start = Date.now();
+      const result: Record<string, "ok" | "failed" | "timeout"> = {};
+      await Promise.all(Object.entries(checks).map(async ([name, check]) => {
+        try {
+          let clear: ReturnType<typeof setTimeout> | undefined;
+          try {
+            result[name] = await Promise.race([
+              Promise.resolve().then(check).then((v) => (v === false ? "failed" : "ok") as "ok" | "failed"),
+              new Promise<"timeout">((done) => { clear = setTimeout(() => done("timeout"), o.timeoutMs ?? 2000); }),
+            ]);
+          } finally {
+            clearTimeout(clear);
+          }
+        } catch (e) {
+          result[name] = "failed";
+          console.warn(`[health] ${name} failed: ${cut((e as Error)?.message, 200)}`);
+        }
+      }));
+      const ok = Object.values(result).every((v) => v === "ok");
+      return new Response(JSON.stringify({ ok, checks: result, ms: Date.now() - start }), { status: ok ? 200 : 503, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+    };
+  }
+
+  // A scheduled job says it ran. The outside monitor expects it again within `every` plus `grace` (default ten minutes) and alerts when it
+  // does not come: "send-reminders has not run since 14:00". Without a monitor address (WATCHTOWER_MONITOR_URL) this does nothing.
+  async function checkIn(job: string, o: { every?: string | number; grace?: string | number } = {}): Promise<boolean> {
+    const base = options.monitorUrl ?? env("WATCHTOWER_MONITOR_URL");
+    if (!base) return false;
+    const work = (async () => {
+      try {
+        const url = new URL(`${base.replace(/\/$/, "")}/checkin/${encodeURIComponent(job)}`);
+        if (o.every != null) url.searchParams.set("every", String(o.every));
+        if (o.grace != null) url.searchParams.set("grace", String(o.grace));
+        url.searchParams.set("app", app());
+        const res = await send(url.toString(), { method: "POST", headers: { "x-watchtower-key": options.monitorKey ?? env("WATCHTOWER_MONITOR_KEY") ?? "" }, signal: AbortSignal.timeout(4000) });
+        if (res && res.ok === false) {
+          console.warn(`[checkin] the monitor answered ${res.status} for ${cut(job, 60)}`);
+          return false;
+        }
+        return true;
+      } catch {
+        console.warn(`[checkin] could not reach the monitor for ${cut(job, 60)}`);
+        return false;
+      }
+    })();
+    keepAlive(work);
+    return work;
+  }
+
+  // The app tells the monitor it exists, so nobody has to keep a list of apps. It sends the app's name and health address once each time the server
+  // starts (watchConsole does this for you), only from production, and only when WATCHTOWER_MONITOR_URL is set. A new app is watched from then on.
+  let registered = false;
+  async function register(o: { url?: string } = {}): Promise<boolean> {
+    try {
+      const base = options.monitorUrl ?? env("WATCHTOWER_MONITOR_URL");
+      const name = app();
+      const vercelEnv = env("VERCEL_ENV");
+      if (!base || name === "local" || (registered && !o.url) || (vercelEnv && vercelEnv !== "production")) return false;
+      const host = env("VERCEL_PROJECT_PRODUCTION_URL");
+      const url = o.url ?? options.healthUrl ?? env("WATCHTOWER_HEALTH_URL") ?? (host ? `https://${host}/api/health` : undefined);
+      if (!url) return false;
+      registered = true;
+      const res = await send(`${base.replace(/\/$/, "")}/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-watchtower-key": options.monitorKey ?? env("WATCHTOWER_MONITOR_KEY") ?? "" },
+        body: JSON.stringify({ app: name, url }),
+        signal: AbortSignal.timeout(4000),
+      });
+      return !(res && res.ok === false);
+    } catch {
+      registered = false;
+      return false;
+    }
+  }
+
+  // Provider health: what hurts customers before an error shows it. Each check has a state, "ok", "warning" or "problem", and an alert goes
+  // out once when the state changes (ok to warning, warning to problem, back to ok), never on every look. The first look that finds
+  // everything ok says nothing. With a monitor address the state is kept there, so it survives servers that start fresh on every request.
+  const providerStates = new Map<string, ProviderState>();
+  async function reportProvider(provider: string, check: string, state: ProviderState, detail = "", o: { app?: string } = {}): Promise<boolean> {
+    try {
+      const base = options.monitorUrl ?? env("WATCHTOWER_MONITOR_URL");
+      if (base && !o.app) {
+        const res = await send(`${base.replace(/\/$/, "")}/provider`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-watchtower-key": options.monitorKey ?? env("WATCHTOWER_MONITOR_KEY") ?? "" },
+          body: JSON.stringify({ app: app(), provider: cut(provider, 80), check: cut(check, 80), state, detail: cut(detail, 300) }),
+          signal: AbortSignal.timeout(4000),
+        });
+        return !(res && res.ok === false);
+      }
+      const project = o.app ?? app();
+      const key = `${project}|${provider}|${check}`;
+      const before = providerStates.get(key);
+      providerStates.set(key, state);
+      if (before === state || (!before && state === "ok")) return false;
+      stats.providers += 1;
+      const text = cut(detail, 300);
+      const view = {
+        problem: { status: "🔴 PROVIDER PROBLEM, act now", means: `${provider} (${check}) has a problem that hurts customers: ${text}`, todo: "Fix it today: top up, ask the provider, or renew the key. Customers are affected until you do.", saw: "Customers' messages or payments may fail" },
+        warning: { status: "🟡 PROVIDER WARNING, act soon", means: `${provider} (${check}) needs attention before it hurts customers: ${text}`, todo: "Sort it out soon. Nothing is broken yet.", saw: "Nothing yet, caught before any error" },
+        ok: { status: "🟢 PROVIDER OK AGAIN", means: `${provider} (${check}) is fine again: ${text}`, todo: "Nothing to do.", saw: "It works again" },
+      }[state];
+      await announce({
+        project,
+        status: view.status,
+        label: `PROVIDER HEALTH: ${provider}`,
+        means: view.means,
+        todo: view.todo,
+        everyone: `Everyone using ${project}`,
+        place: { feature: `${provider}, ${check}` },
+        how: [["Doing", `Checking ${provider} (${check}) ahead of customers`], ["Saw", view.saw], ["Cause", text || "not given"], ["Changed", `${before ?? "first look"} to ${state}`], ["How many", "once, on this change"]],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // A balance (SMS credit, payment float) below the amount you set. At or below zero is a problem, below the amount a warning.
+  const providerBalance = (provider: string, balance: number, o: { min: number; unit?: string; check?: string; app?: string }) => {
+    const unit = o.unit ? `${o.unit} ` : "";
+    const state: ProviderState = balance <= 0 ? "problem" : balance < o.min ? "warning" : "ok";
+    return reportProvider(provider, o.check ?? "balance", state, `Balance is ${unit}${balance}, ${state === "ok" ? "above" : "below"} the ${unit}${o.min} minimum.`, o);
+  };
+
+  // A sender ID (or any approval) that is not approved yet.
+  const providerSender = (provider: string, approved: boolean, o: { sender?: string; check?: string; app?: string } = {}) =>
+    reportProvider(provider, o.check ?? "sender ID", approved ? "ok" : "problem", approved ? `Sender ID${o.sender ? ` "${o.sender}"` : ""} is approved.` : `Sender ID${o.sender ? ` "${o.sender}"` : ""} is not approved, so messages may not be delivered.`, o);
+
+  // An API key that is about to expire: a warning inside warnDays (default 14), a problem once it has.
+  const providerKeyExpiry = (provider: string, expires: Date | string | number, o: { warnDays?: number; check?: string; app?: string } = {}) => {
+    const at = new Date(expires).getTime();
+    if (!Number.isFinite(at)) return Promise.resolve(false);
+    const days = Math.ceil((at - Date.now()) / 86_400_000);
+    const state: ProviderState = days <= 0 ? "problem" : days <= (o.warnDays ?? 14) ? "warning" : "ok";
+    return reportProvider(provider, o.check ?? "API key", state, days <= 0 ? `The key expired on ${new Date(at).toISOString().slice(0, 10)}.` : `The key expires in ${days} day${days === 1 ? "" : "s"}, on ${new Date(at).toISOString().slice(0, 10)}.`, o);
+  };
+
+  return { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, announce, flush: drain, providerStates, queue, register };
 }
 
 // The one most apps need, reading its keys from the environment.
 const watchtower = createWatchtower();
-export const { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho } = watchtower;
+export const { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, register } = watchtower;
