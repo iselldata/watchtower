@@ -13,11 +13,13 @@ import {
   handleBrowserErrorReport,
   handleErrorReportTest,
   healthCheck,
+  notifyHandler,
   onRequestError,
   parseDuration,
   providerBalance,
   providerKeyExpiry,
   providerSender,
+  reach,
   register,
   reportBrowserError,
   reportError,
@@ -30,7 +32,7 @@ import {
   timedHandler,
   watchConsole,
   whoLines
-} from "./chunk-OQM6RAEJ.js";
+} from "./chunk-IAMVEJIE.js";
 export {
   KNOWN,
   LEVEL,
@@ -46,11 +48,13 @@ export {
   handleBrowserErrorReport,
   handleErrorReportTest,
   healthCheck,
+  notifyHandler,
   onRequestError,
   parseDuration,
   providerBalance,
   providerKeyExpiry,
   providerSender,
+  reach,
   register,
   reportBrowserError,
   reportError,

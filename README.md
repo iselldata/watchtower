@@ -393,17 +393,7 @@ overnight (worst first, how many times, how many people, how many of those waite
 **follow-ups still open**, each with the person's details and tappable phone and WhatsApp links. Apps that had a quiet day get no message, only a name in
 "Quiet yesterday". The line **"Watchtower is alive"** follows in the main chat.
 
-#### Follow-ups: who still needs a call
-
-Every alert that names people (and is not a note) carries a button, **✅ Followed up**. Tap it once you have reached them and they drop off the
-list. Somebody who is hit again afterwards is open again. From inside an app (an admin screen with a "Called" button) do the same with
-`followedUp(who)`, with the same `Account` or `Phone` as the alert. One-time set-up for the button, after the monitor is deployed:
-
-```bash
-curl -X POST -H "x-watchtower-key: $WATCHTOWER_MONITOR_KEY" https://<the monitor>/api/watchtower/setup-telegram
-```
-
-That tells Telegram to send button taps to the monitor (checked with the secret). Without it everything else works and the buttons say nothing.
+See **Following up with customers** below for the buttons, the follow-up list and the "it is fixed" message.
 
 ### 5. The weekly summary, Monday
 
@@ -412,6 +402,90 @@ On Monday morning, after the digest, each app gets its week in its topic: the **
 
 What the monitor keeps for this is counts and the short who-details already shown in alerts, in its own database, for two weeks (people for a
 month). The apps send each event with `x-watchtower-key`; at most 120 a minute per server.
+
+## Following up with customers
+
+Phase 4 turns "who do I call?" into a list you work through. It needs the monitor, and Telegram has to be set up as in *Fewer, better alerts*
+(a group with topics, then once: `POST <monitor>/api/watchtower/setup-telegram`; run it again after updating, because it now also listens for messages).
+
+### 1. Buttons on every alert that names people
+
+```
+[📞 Call] [💬 WhatsApp] [🔗 Open in admin]
+[📱 Contacted] [✅ Handled] [🛠 Fixed]
+[🔕 Mute 1 hour]
+```
+
+- **Call:** Telegram does not allow phone links in buttons, so Call sends the number(s) back as a message you tap. With one person, **WhatsApp** and
+  **Open in admin** open straight away (`wa.me`, and the person's `Open` link); with several they send everyone's links in one message.
+- **Contacted** and **Handled** move the status of everyone the alert named. **Fixed** is the whole problem (see 3).
+- **Mute 1 hour** stops that problem being sent for an hour (the next alert about it is dropped). It is still counted for the digest.
+- A note that names people gets only the contact buttons and Mute. An alert that names nobody has no buttons.
+- If Telegram ever refuses a button, the alert is sent without it, so a bad link never costs you the alert.
+
+### 2. Follow-ups
+
+Every person named by an urgent alert or a problem becomes a **follow-up**: app, person (name, phone, WhatsApp, e-mail, the link to open),
+the problem, when it happened, how many times, a status and, optionally, a note. One person with one problem is one follow-up, however often it repeats.
+
+| status | means |
+|---|---|
+| 🆕 **new** | nobody has been in touch |
+| 📞 **contacted** | you called or wrote |
+| ✅ **helped** | sorted out, closed |
+| 📨 **told** | they were told it is fixed (see 3), closed |
+
+Somebody who is hit by the same problem again after they were closed is a new follow-up. In the group, **`/followups`** lists the open ones: inside an app's
+topic it shows that app, in the main chat every app with open ones. Each has **Contacted** and **Handled** buttons that move it on and update the list in place.
+The morning digest lists the open ones too.
+
+### 3. Tell everyone it is fixed
+
+Tap **🛠 Fixed** under an alert. Everyone that problem hit is marked, and you are shown one message to approve:
+
+```
+Passa · 🛠 FIXED, tell them?
+Marked fixed: Error in POST /api/orders/messages
+2 people can be messaged; 1 person has no number and is skipped.
+The message each one gets (nothing is sent until you tap Send):
+“Hi Ama, the problem with your order messages is fixed. Sorry for the trouble.”
+It goes from Passa, by WhatsApp where they have it, else SMS.
+[✅ Send to 2 people] [✏️ Change the text] [Cancel]
+```
+
+**You approve the text every time**: nothing is sent until you tap Send, and "Change the text" lets you reply with your own (use `{name}` for their first name; 5 to 300 characters).
+The words after "the problem" come from the alert: `reportError(where, error, { tell: "with your order messages" })`, or `tell` on an `explain` entry; without them it says
+"the problem you ran into". Keep it to your own short words, never anything a customer typed.
+
+Watchtower does not hold your WhatsApp or SMS account, so the **app does the sending**. Add one route to the app, `app/api/watchtower/notify/route.ts`:
+
+```ts
+import { notifyHandler } from "@demonbloodx2/watchtower/next";
+export const POST = notifyHandler(async ({ who, text, channel }) => {
+  // channel is "whatsapp" when the person has a WhatsApp number, else "sms". Throw if it could not be sent.
+  await sendWhatsAppOrSms(who.WhatsApp ?? who.Phone, text, channel);
+});
+```
+
+Only the monitor, with the shared key, can call it, and it sends exactly the text it is given. A person is marked **told** only when the app says it was sent; the ones it could not
+reach are named, and the same message stays waiting so you can tap Send again. An app with no route yet is told so ("cannot send messages yet").
+The monitor learns the route's address when the app registers (default `https://<the app>/api/watchtower/notify`; `notifyUrl` or `WATCHTOWER_NOTIFY_URL` to change it).
+
+From an admin screen you can also close a follow-up yourself: `followedUp(who)` marks everything open for that person as helped.
+
+### 4. People who keep having trouble
+
+When the same person has a problem again within 30 days, the alert says so inside their Who block: `Repeat: Third problem in 30 days, needs extra care`.
+A problem counts once per person per day, however often it repeats. The count is per app.
+
+### 5. Privacy
+
+- **Only your chat can use the bot.** Taps and messages from any other chat get no answer, and Telegram's own calls must carry the shared secret. To limit it further to certain people inside the group, set
+  `WATCHTOWER_ALLOWED_USERS` (Telegram user ids, comma separated) or the monitor option `allowedUsers`.
+- **Follow-ups are deleted 90 days after they are closed.** Open ones stay until somebody helps them. The 30-day memory behind "third problem" is kept 35 days.
+- **No message bodies, nothing a customer typed.** What is kept about a person is exactly what your app put in `who` (name, phone, account, links), so do not put typed text in it.
+  What is kept about a problem is its explanation, or its kind and route ("Error in POST /api/orders"), never the error's own words, which can contain what somebody typed.
+  The approved text is thrown away once it has been sent, and the text sent to each person is never stored.
 
 ## Refused requests
 

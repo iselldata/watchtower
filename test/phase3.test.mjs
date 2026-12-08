@@ -261,8 +261,8 @@ test("4. morning digest: at 08:00 each app gets what broke, how many people, wha
   const text = passa.text.replace(/<[^>]+>/g, "");
   console.log("\n" + text);
   assert.match(text, /What broke yesterday \(7 Dec\) and overnight/);
-  assert.match(text, /🚨 Paystack did not answer \(POST \/api\/pay\): once, 1 person\n/);
-  assert.match(text, /⚠️ Cart total was empty \(POST \/api\/cart\): 2 times, 2 people \(1 at night\)/);
+  assert.match(text, /🚨 Error in POST \/api\/pay: once, 1 person\n/);
+  assert.match(text, /⚠️ Error in POST \/api\/cart: 2 times, 2 people \(1 at night\)/);
   assert.match(text, /📝 A form was turned away: POST \/api\/signup: once/);
   assert.match(text, /Alerts that waited for this digest: 3/);
   assert.match(text, /People hit: 3/);
@@ -327,32 +327,30 @@ test("4. morning digest: what the monitor saw at night (an app back up) waits fo
 
 // ---- the button that closes a follow-up ------------------------------------------------------------------------------------------------
 
-test("4. follow-ups: a button under the alert closes it, and the digest stops listing those people", async () => {
+test("4. follow-ups: Handled under the alert closes it, and the digest stops listing those people", async () => {
   const back = quiet();
   const { w } = await aDayAndANight();
   const urgent = w.messages().find((m) => /Paystack did not answer/.test(m.text));
-  assert.ok(urgent.reply_markup, "an alert about people has the button");
-  const data = urgent.reply_markup.inline_keyboard[0][0].callback_data;
-  assert.match(data, /^fu:[a-z0-9]{8}$/);
+  const buttons = urgent.reply_markup.inline_keyboard.flat();
+  const handled = buttons.find((b) => /Handled/.test(b.text)).callback_data;
+  assert.match(handled, /^st:h:[a-z0-9]{8}$/);
   const note = w.messages().find((m) => /A form was turned away|REFUSED/.test(m.text));
   assert.equal(note, undefined, "a note was kept for the morning, so it has no button to need");
 
-  const tap = (secret, chat = "-100") => w.monitor.handle(new Request("https://monitor.test/api/watchtower/telegram", { method: "POST", headers: { "x-telegram-bot-api-secret-token": secret, "content-type": "application/json" }, body: JSON.stringify({ callback_query: { id: "cb1", data, message: { message_id: 7, chat: { id: chat } } } }) }));
+  const tap = (secret, chat = "-100") => w.monitor.handle(new Request("https://monitor.test/api/watchtower/telegram", { method: "POST", headers: { "x-telegram-bot-api-secret-token": secret, "content-type": "application/json" }, body: JSON.stringify({ callback_query: { id: "cb1", data: handled, from: { id: 5 }, message: { message_id: 7, chat: { id: chat } } } }) }));
   assert.equal((await tap("wrong")).status, 401, "only Telegram, with the secret, may tap");
   const before = w.calls.length;
   assert.equal((await tap("k", "999")).status, 200);
-  assert.ok(!w.calls.slice(before).some((c) => c.method === "editMessageReplyMarkup"), "a tap from another chat is ignored");
+  assert.ok(!w.calls.slice(before).some((c) => c.text), "a tap from another chat is ignored, with no answer that says anything");
   assert.equal((await tap("k")).status, 200);
-  const answers = w.calls.slice(before).map((c) => c.method);
-  assert.ok(answers.includes("answerCallbackQuery") && answers.includes("editMessageReplyMarkup"));
-  assert.match(w.calls.find((c) => c.method === "answerCallbackQuery" && c.text).text, /Marked: 1 person followed up/);
+  assert.match(w.calls.find((c) => c.method === "answerCallbackQuery" && c.text).text, /Marked helped: 1 person/);
 
   w.clock.t = at(8, 8, 0);
   const n = w.messages().length;
   await w.monitor.tick();
   const text = w.messages().slice(n).find((m) => /MORNING DIGEST/.test(m.text)).text.replace(/<[^>]+>/g, "");
   assert.match(text, /Follow-ups still open \(2\)/);
-  assert.ok(!text.includes("Kofi Boateng"), "Kofi was followed up");
+  assert.ok(!text.includes("Kofi Boateng"), "Kofi was helped");
   assert.ok(text.includes("Ama Mensah") && text.includes("Esi Owusu"));
   back();
 });
@@ -406,8 +404,8 @@ test("5. weekly: on Monday, per app, the top five problems, how many people, how
   console.log("\n" + text);
   const rows = text.split("\n").filter((l) => /^\d\. /.test(l));
   assert.equal(rows.length, 5, "the top five");
-  assert.match(rows[0], /^1\. 🚨 Paystack did not answer/, "the worst first");
-  assert.match(rows[1], /^2\. .*Thing 5 failed.*: 5 times, 5 people/);
+  assert.match(rows[0], /^1\. 🚨 Error in POST \/api\/pay/, "the worst first");
+  assert.match(rows[1], /^2\. .*Error in POST \/api\/thing5: 5 times, 5 people/);
   assert.match(text, /People affected: 18/);
   assert.match(text, /Followed up: 1/);
   assert.match(text, /Still open: 17/);

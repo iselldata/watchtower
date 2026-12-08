@@ -153,6 +153,31 @@ function guessSeverity(kind, status, where, page, message) {
   if (kind === "slow" || kind === "rejected" || status === "blip" || status === "info") return "note";
   return CRITICAL_PLACE.test(`${where} ${page}`) || CRITICAL_TEXT.test(message) ? "urgent" : "problem";
 }
+var ORDINAL = { 2: "Second", 3: "Third", 4: "Fourth", 5: "Fifth", 6: "Sixth", 7: "Seventh", 8: "Eighth", 9: "Ninth", 10: "Tenth" };
+function keyboardFor(id, people, severity) {
+  if (!people.length) return void 0;
+  const wa = (w) => {
+    const v = pick(w, "whatsapp");
+    if (v && /^https?:\/\/[^\s<>"]+$/i.test(v)) return v;
+    const d = (v ?? pick(w, "phone") ?? "").replace(/\D/g, "");
+    return d.length >= 7 ? `https://wa.me/${d}` : void 0;
+  };
+  const open = (w) => {
+    const v = pick(w, "open");
+    return v && /^https:\/\/[^\s<>"]+$/i.test(v) ? v : void 0;
+  };
+  const rows = [];
+  const top = [];
+  if (people.some((w) => /\d{5,}/.test(pick(w, "phone") ?? pick(w, "whatsapp") ?? ""))) top.push({ text: "\u{1F4DE} Call", callback_data: `ca:${id}` });
+  const was = people.map(wa).filter((x) => !!x);
+  if (was.length) top.push(people.length === 1 ? { text: "\u{1F4AC} WhatsApp", url: was[0] } : { text: "\u{1F4AC} WhatsApp", callback_data: `wa:${id}` });
+  const opens = people.map(open).filter((x) => !!x);
+  if (opens.length) top.push(people.length === 1 ? { text: "\u{1F517} Open in admin", url: opens[0] } : { text: "\u{1F517} Open in admin", callback_data: `op:${id}` });
+  if (top.length) rows.push(top);
+  if (severity !== "note") rows.push([{ text: "\u{1F4F1} Contacted", callback_data: `st:c:${id}` }, { text: "\u2705 Handled", callback_data: `st:h:${id}` }, { text: "\u{1F6E0} Fixed", callback_data: `fx:${id}` }]);
+  rows.push([{ text: "\u{1F515} Mute 1 hour", callback_data: `mu:${id}` }]);
+  return { inline_keyboard: rows };
+}
 var SEVERITIES = ["urgent", "problem", "note"];
 var asSeverity = (v) => SEVERITIES.includes(v) ? v : void 0;
 function hourIn(ms, timeZone) {
@@ -345,6 +370,22 @@ function createWatchtower(options = {}) {
     } catch {
     }
   }
+  async function ask(event) {
+    try {
+      if (options.recorder) {
+        const got = await Promise.race([Promise.resolve(options.recorder(event)), new Promise((done) => setTimeout(() => done(void 0), 2500))]);
+        return got && typeof got === "object" ? got : void 0;
+      }
+      const base = monitorBase();
+      if (!base || !monitorKey()) return void 0;
+      const res = await send(`${base}/event`, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": monitorKey() }, body: JSON.stringify(event), signal: AbortSignal.timeout(2500) });
+      if (!res || res.ok === false) return void 0;
+      const body = await res.json();
+      return body && typeof body === "object" ? body : void 0;
+    } catch {
+      return void 0;
+    }
+  }
   const topics = /* @__PURE__ */ new Map();
   async function topicOf(project) {
     try {
@@ -385,12 +426,12 @@ function createWatchtower(options = {}) {
   async function deliver(html, o = {}) {
     const t = token();
     const c = chat();
-    const attempt = async (text, parse, thread) => {
+    const attempt = async (text, parse, thread, markup = o.markup) => {
       try {
         const res = await send(`https://api.telegram.org/bot${t}/sendMessage`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chat_id: c, text, ...parse ? { parse_mode: "HTML" } : {}, ...thread ? { message_thread_id: thread } : {}, ...o.markup ? { reply_markup: o.markup } : {}, disable_web_page_preview: true }),
+          body: JSON.stringify({ chat_id: c, text, ...parse ? { parse_mode: "HTML" } : {}, ...thread ? { message_thread_id: thread } : {}, ...markup ? { reply_markup: markup } : {}, disable_web_page_preview: true }),
           signal: AbortSignal.timeout(4e3)
         });
         if (!(res && res.ok === false)) return { ok: true, retry: false, why: "", threw: false, status: 200 };
@@ -402,9 +443,11 @@ function createWatchtower(options = {}) {
     const first = await attempt(html, true, o.thread);
     if (first.ok || first.threw) return first;
     const second = await attempt(plainOf(html).slice(0, 4e3), false, o.thread);
-    if (second.ok || second.threw || !o.thread || second.status !== 400) return second;
+    if (second.ok || second.threw || second.status !== 400) return second;
+    const third = o.markup ? await attempt(plainOf(html).slice(0, 4e3), false, o.thread, void 0) : second;
+    if (third.ok || third.threw || !o.thread || third.status !== 400) return third;
     topicBad(o.project, o.thread);
-    return attempt(plainOf(html).slice(0, 4e3), false);
+    return attempt(plainOf(html).slice(0, 4e3), false, void 0, void 0);
   }
   function lose(html, r, first, failures, o = {}) {
     const willRetry = r.retry && failures <= retryMs.length;
@@ -466,6 +509,7 @@ ${note}${q.html.slice(cut1)}`, where);
   const personId = (p) => p.id ?? (p.text ? `t:${p.text.toLowerCase().slice(0, 80)}` : void 0);
   const newId = () => Math.random().toString(36).slice(2, 10).padEnd(8, "0");
   const tracked = () => !!options.recorder || canKeep();
+  const whoId = (w) => idOf(w) ?? (textOf(w) ? `t:${textOf(w).toLowerCase().slice(0, 80)}` : void 0);
   function tell(kind, fields, people = {}) {
     if (!token() || !chat()) return;
     const work = (async () => {
@@ -487,9 +531,10 @@ ${note}${q.html.slice(cut1)}`, where);
         const known = [...options.explain ?? [], ...KNOWN].find((e) => e.match.test(`${fields.message ?? ""} ${fields.stack ?? ""}`));
         const base = kind === "rejected" ? "info" : known?.status ?? "stuck";
         const severity = asSeverity(people.severity) ?? asSeverity(known?.severity) ?? asSeverity(options.severity?.({ kind, where: cut(fields.where, 200), message: cut(fields.message, 400), status: base })) ?? guessSeverity(kind, base, cut(fields.where, 200), cut(fields.page, 200), cut(fields.message, 400));
-        const title = kind === "slow" ? `Slow: ${where}` : kind === "rejected" ? `A form was turned away: ${where}` : `${cut(known?.means ?? fields.message ?? "An error", 110)}${where ? ` (${where})` : ""}`;
+        const title = kind === "slow" ? `Slow: ${where}` : kind === "rejected" ? `A form was turned away: ${where}` : `${cut(known?.means ?? `${cut(fields.name, 40) || (kind === "browser" ? "Page crash" : "Error")} in ${where || found || "the app"}`, 140)}`;
+        const customerWords = cut(people.tell ?? known?.tell, 80) || void 0;
         const quiet = severity !== "urgent" && quietNow() && canKeep();
-        record({ type: "event", app: app(), key, title: cut(title, 160), severity, kind, held: quiet, at: clockNow(), people: persons.flatMap((p) => {
+        record({ type: "event", app: app(), key, title: cut(title, 160), tell: customerWords, severity, kind, held: quiet, at: clockNow(), people: persons.flatMap((p) => {
           const id = personId(p);
           return id ? [{ id, who: p.who }] : [];
         }).slice(0, 20) });
@@ -523,25 +568,35 @@ ${note}${q.html.slice(cut1)}`, where);
           `How many: ${times === 1 ? "once" : `${times} times since the last message`}${peopleTotal > 1 ? `, ${peopleTotal} people` : peopleTotal === 1 ? ", 1 person" : ""}`
         ];
         const heldLine = turn.held > 0 ? `Also happened ${turn.held} more time${turn.held === 1 ? "" : "s"} since the last message${turn.legacy.length ? `, to: ${esc(turn.legacy.join(" | "))}` : ""}.` : "";
-        const listed = [...persons.flatMap((p) => {
-          const id = personId(p);
-          return id ? [id] : [];
-        }), ...turn.pending.flatMap((w) => {
-          const id = idOf(w) ?? (textOf(w) ? `t:${textOf(w).toLowerCase().slice(0, 80)}` : void 0);
-          return id ? [id] : [];
-        })];
-        const button = severity !== "note" && listed.length && tracked() ? newId() : void 0;
-        if (button) record({ type: "alert", app: app(), id: button, ids: listed.slice(0, 200), at: clockNow() });
+        const listedWho = [...persons.map((p) => p.who), ...turn.pending];
+        let repeats = {};
+        let buttonId;
+        if (tracked()) {
+          buttonId = newId();
+          const answer = await ask({ type: "alert", app: app(), id: buttonId, key, ids: listedWho.flatMap((w) => {
+            const id = whoId(w);
+            return id ? [id] : [];
+          }).slice(0, 200), people: listedWho.slice(0, 20), at: clockNow() });
+          if (answer?.muted) {
+            stats.counted += 1;
+            return;
+          }
+          repeats = answer?.repeats ?? {};
+        }
+        const mark = (w) => {
+          const n = repeats[whoId(w) ?? ""];
+          return n && n >= 2 ? { ...w, Repeat: `${ORDINAL[n] ?? `${n}th`} problem in 30 days, needs extra care` } : w;
+        };
         await post(fit([
           `<b>${esc(app())}</b> \xB7 ${status}`,
           label,
           turn.again ? "Same problem again, to someone new." : "",
           ...plain.map(esc),
-          ...peopleRows({ who, affected, pending: turn.pending, more: turn.more }),
+          ...peopleRows({ who: who ? mark(who) : void 0, affected: affected.map(mark), pending: turn.pending.map(mark), more: turn.more }),
           ...placeRows({ app: set.App ?? `${app()}${vercelEnv ? ` (${vercelEnv})` : ""}${sha ? ` ${sha.slice(0, 7)}` : ""}`, page, others, feature: set.Feature ?? (where || void 0), code }),
           ...howRows,
           heldLine
-        ], fields.stack), { markup: button ? { inline_keyboard: [[{ text: "\u2705 Followed up", callback_data: `fu:${button}` }]] } : void 0 });
+        ], fields.stack), { markup: buttonId && listedWho.length ? keyboardFor(buttonId, listedWho, severity) : void 0 });
       } catch {
       }
     })();
@@ -565,13 +620,13 @@ ${note}${q.html.slice(cut1)}`, where);
   function reportError2(where, error, extra = {}) {
     try {
       const e = error instanceof Error ? error : new Error(cut(error, 300));
-      const { who, affected, severity, where: placeRaw, ...rest } = extra && typeof extra === "object" ? extra : {};
+      const { who, affected, severity, tell: tell2, where: placeRaw, ...rest } = extra && typeof extra === "object" ? extra : {};
       const mine = cleanWho(who);
       const place = cleanPlace(placeRaw);
       if (placeRaw !== void 0 && !place && typeof placeRaw === "string") rest.where = placeRaw;
       const others = Array.isArray(affected) ? affected.slice(0, 200).map(cleanWho).filter((w) => !!w) : [];
       const base = { where, name: e.name, message: cut(e.message, 400), digest: error?.digest, stack: cut(e.stack, 1200) };
-      line("error", { ...base, ...rest, ...mine ? { who: mine } : {}, ...others.length ? { affected: others } : {}, ...place ? { place } : {} }, { who: mine, affected: others, place, severity: asSeverity(severity) }, base);
+      line("error", { ...base, ...rest, ...mine ? { who: mine } : {}, ...others.length ? { affected: others } : {}, ...place ? { place } : {} }, { who: mine, affected: others, place, severity: asSeverity(severity), tell: typeof tell2 === "string" ? tell2 : void 0 }, base);
     } catch {
     }
   }
@@ -779,7 +834,7 @@ ${note}${q.html.slice(cut1)}`, where);
       const res = await send(`${base.replace(/\/$/, "")}/register`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-watchtower-key": options.monitorKey ?? env("WATCHTOWER_MONITOR_KEY") ?? "" },
-        body: JSON.stringify({ app: name, url }),
+        body: JSON.stringify({ app: name, url, notify: options.notifyUrl ?? env("WATCHTOWER_NOTIFY_URL") ?? (host ? `https://${host}/api/watchtower/notify` : void 0) }),
         signal: AbortSignal.timeout(4e3)
       });
       return !(res && res.ok === false);
@@ -787,6 +842,37 @@ ${note}${q.html.slice(cut1)}`, where);
       registered = false;
       return false;
     }
+  }
+  function notifyHandler2(sender) {
+    return async (request) => {
+      try {
+        const given = request.headers.get("x-watchtower-key") ?? "";
+        const secret = monitorKey();
+        if (!secret || given.length !== secret.length || [...given].reduce((d, c, i) => d | c.charCodeAt(0) ^ secret.charCodeAt(i), 0) !== 0) return new Response(null, { status: 401 });
+        const text = await request.text();
+        if (text.length > 6e4) return new Response(null, { status: 413 });
+        const body = JSON.parse(text);
+        const results = [];
+        for (const job of (body.jobs ?? []).slice(0, 50)) {
+          const id = cut(job.id, 40);
+          const who = cleanWho(job.who);
+          const words = cut(job.text, 400).trim();
+          if (!who || !words) {
+            results.push({ id, ok: false, why: "nothing to send" });
+            continue;
+          }
+          try {
+            await sender({ who, text: words, channel: job.channel === "sms" ? "sms" : "whatsapp", app: app() });
+            results.push({ id, ok: true });
+          } catch (e) {
+            results.push({ id, ok: false, why: cut(e?.message ?? e, 120) });
+          }
+        }
+        return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+      } catch {
+        return new Response(null, { status: 400 });
+      }
+    };
   }
   const providerStates = /* @__PURE__ */ new Map();
   async function reportProvider2(provider, check, state, detail = "", o = {}) {
@@ -842,15 +928,16 @@ ${note}${q.html.slice(cut1)}`, where);
     const state = days <= 0 ? "problem" : days <= (o.warnDays ?? 14) ? "warning" : "ok";
     return reportProvider2(provider, o.check ?? "API key", state, days <= 0 ? `The key expired on ${new Date(at).toISOString().slice(0, 10)}.` : `The key expires in ${days} day${days === 1 ? "" : "s"}, on ${new Date(at).toISOString().slice(0, 10)}.`, o);
   };
-  return { reportError: reportError2, reportRejected: reportRejected2, reportBrowserError: reportBrowserError2, handleBrowserErrorReport: handleBrowserErrorReport2, handleErrorReportTest: handleErrorReportTest2, onRequestError: onRequestError2, watchConsole: watchConsole2, setWho: setWho2, reportSlow: reportSlow2, timed: timed2, timedHandler: timedHandler2, healthCheck: healthCheck2, checkIn: checkIn2, reportProvider: reportProvider2, providerBalance: providerBalance2, providerSender: providerSender2, providerKeyExpiry: providerKeyExpiry2, sendDigest: sendDigest2, announce, say, followedUp: followedUp2, flush: drain, providerStates, queue, register: register2 };
+  return { reportError: reportError2, reportRejected: reportRejected2, reportBrowserError: reportBrowserError2, handleBrowserErrorReport: handleBrowserErrorReport2, handleErrorReportTest: handleErrorReportTest2, onRequestError: onRequestError2, watchConsole: watchConsole2, setWho: setWho2, reportSlow: reportSlow2, timed: timed2, timedHandler: timedHandler2, healthCheck: healthCheck2, checkIn: checkIn2, reportProvider: reportProvider2, providerBalance: providerBalance2, providerSender: providerSender2, providerKeyExpiry: providerKeyExpiry2, sendDigest: sendDigest2, announce, say, followedUp: followedUp2, notifyHandler: notifyHandler2, flush: drain, providerStates, queue, register: register2 };
 }
 var watchtower = createWatchtower();
-var { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, register, followedUp } = watchtower;
+var { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, register, followedUp, notifyHandler } = watchtower;
 
 export {
   KNOWN,
   cut,
   esc,
+  reach,
   whoLines,
   LEVEL,
   parseDuration,
@@ -878,5 +965,6 @@ export {
   providerKeyExpiry,
   sendDigest,
   register,
-  followedUp
+  followedUp,
+  notifyHandler
 };

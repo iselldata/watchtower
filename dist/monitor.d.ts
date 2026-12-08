@@ -27,6 +27,7 @@ interface MonitorOptions extends WatchtowerOptions {
     statePath?: string;
     store?: MonitorStore;
     digestHour?: number;
+    allowedUsers?: (string | number)[];
     now?: () => number;
 }
 type AppState = {
@@ -51,11 +52,32 @@ type Bucket = {
     h: number;
     ids: string[];
 };
-type Person = {
+type Status = "new" | "contacted" | "helped" | "told";
+type Item = {
+    id: string;
+    app: string;
+    pid: string;
+    pk: string;
     who: WatchWho;
-    at: number;
     title: string;
-    done?: number;
+    tell?: string;
+    first: number;
+    last: number;
+    count: number;
+    status: Status;
+    closedAt?: number;
+    fixed?: boolean;
+};
+type Draft = {
+    id: string;
+    app: string;
+    title: string;
+    items: string[];
+    skipped: number;
+    text: string;
+    state: "draft" | "sending" | "sent" | "cancelled";
+    prompt?: number;
+    at: number;
 };
 type State = {
     apps: Record<string, AppState>;
@@ -66,6 +88,7 @@ type State = {
     registered: Record<string, {
         url: string;
         at: number;
+        notify?: string;
     }>;
     queue: {
         html: string;
@@ -76,10 +99,15 @@ type State = {
         markup?: unknown;
     }[];
     days: Record<string, Record<string, Record<string, Bucket>>>;
-    people: Record<string, Record<string, Person>>;
+    followups: Record<string, Item>;
+    seenp: Record<string, Record<string, string[]>>;
+    mutes: Record<string, Record<string, number>>;
+    drafts: Record<string, Draft>;
     alerts: Record<string, {
         app: string;
+        pk: string;
         ids: string[];
+        people: WatchWho[];
         at: number;
     }>;
     topics: Record<string, number>;
@@ -181,6 +209,12 @@ declare function createMonitor(options?: MonitorOptions): {
             project?: string;
         }) => Promise<void>;
         followedUp: (who: WatchWho | WatchWho[]) => Promise<boolean>;
+        notifyHandler: (sender: (job: {
+            who: WatchWho;
+            text: string;
+            channel: "whatsapp" | "sms";
+            app: string;
+        }) => void | Promise<void>) => (request: Request) => Promise<Response>;
         flush: () => Promise<void>;
         providerStates: Map<string, ProviderState>;
         queue: {
@@ -295,6 +329,12 @@ declare function vercelMonitor(options: MonitorOptions): {
                 project?: string;
             }) => Promise<void>;
             followedUp: (who: WatchWho | WatchWho[]) => Promise<boolean>;
+            notifyHandler: (sender: (job: {
+                who: WatchWho;
+                text: string;
+                channel: "whatsapp" | "sms";
+                app: string;
+            }) => void | Promise<void>) => (request: Request) => Promise<Response>;
             flush: () => Promise<void>;
             providerStates: Map<string, ProviderState>;
             queue: {

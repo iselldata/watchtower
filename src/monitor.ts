@@ -10,7 +10,7 @@
 // (vercelMonitor), and everything else is the same.
 import { createServer } from "node:http";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { clock, createWatchtower, esc, formatDuration, parseDuration, whoLines, type ProviderState, type Severity, type WatchEvent, type WatchWho, type WatchtowerOptions } from "./index";
+import { clock, createWatchtower, esc, formatDuration, parseDuration, reach, type ProviderState, type Severity, type WatchEvent, type WatchWho, type WatchtowerOptions } from "./index";
 
 export interface MonitorApp {
   name: string;
@@ -55,6 +55,9 @@ export interface MonitorOptions extends WatchtowerOptions {
   store?: MonitorStore;
   // The hour (in timeZone) after which the daily line is sent. Default 8.
   digestHour?: number;
+  // Telegram user ids allowed to press the bot's buttons and use /followups, on top of the chat check. Default: WATCHTOWER_ALLOWED_USERS, else
+  // anybody in the configured chat. Nobody outside that chat is ever answered.
+  allowedUsers?: (string | number)[];
   // For tests.
   now?: () => number;
 }
@@ -64,18 +67,25 @@ type JobState = { last: number; every: number; grace: number; app?: string; late
 // What the digests are made from: each day, for each app, one count per kind of problem; the people hit and whether they were followed up;
 // and which people each alert with a button named.
 type Bucket = { t: string; s: Severity; n: number; h: number; ids: string[] };
-type Person = { who: WatchWho; at: number; title: string; done?: number };
+// A follow-up: one person hit by one problem, from the first alert until 90 days after it was closed. Never anything a customer typed.
+type Status = "new" | "contacted" | "helped" | "told";
+type Item = { id: string; app: string; pid: string; pk: string; who: WatchWho; title: string; tell?: string; first: number; last: number; count: number; status: Status; closedAt?: number; fixed?: boolean };
+// A message to tell people a problem is fixed, waiting for Samuella to approve it.
+type Draft = { id: string; app: string; title: string; items: string[]; skipped: number; text: string; state: "draft" | "sending" | "sent" | "cancelled"; prompt?: number; at: number };
 type State = {
   apps: Record<string, AppState>;
   jobs: Record<string, JobState>;
   providers: Record<string, ProviderState>;
   digestDay?: string;
   weekDay?: string;
-  registered: Record<string, { url: string; at: number }>;
+  registered: Record<string, { url: string; at: number; notify?: string }>;
   queue: { html: string; first: number; failures: number; thread?: number; project?: string; markup?: unknown }[];
   days: Record<string, Record<string, Record<string, Bucket>>>;
-  people: Record<string, Record<string, Person>>;
-  alerts: Record<string, { app: string; ids: string[]; at: number }>;
+  followups: Record<string, Item>;
+  seenp: Record<string, Record<string, string[]>>;
+  mutes: Record<string, Record<string, number>>;
+  drafts: Record<string, Draft>;
+  alerts: Record<string, { app: string; pk: string; ids: string[]; people: WatchWho[]; at: number }>;
   topics: Record<string, number>;
   topicsOff?: number;
 };
@@ -117,7 +127,7 @@ export function createMonitor(options: MonitorOptions = {}) {
     },
   });
 
-  const empty = (): State => ({ apps: {}, jobs: {}, providers: {}, registered: {}, queue: [], days: {}, people: {}, alerts: {}, topics: {} });
+  const empty = (): State => ({ apps: {}, jobs: {}, providers: {}, registered: {}, queue: [], days: {}, followups: {}, seenp: {}, mutes: {}, drafts: {}, alerts: {}, topics: {} });
   let state = empty();
 
   // Jobs named in the options are expected from the start, so one that never checks in is noticed too.
@@ -175,10 +185,36 @@ export function createMonitor(options: MonitorOptions = {}) {
     }
   }
 
-  // ---- Phase 3: what was reported, and the topics, the buttons and the digests made from it --------------------------------------
+  // ---- Phase 3 and 4: what was reported, the follow-ups, the bot, and the digests made from them ----------------------------------
   const dayOf = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(ms);
   const weekdayOf = (ms: number) => new Intl.DateTimeFormat("en-GB", { timeZone: tz, weekday: "short" }).format(ms);
   const nice = (day: string) => new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "numeric", month: "short" }).format(Date.parse(`${day}T12:00:00Z`));
+  const hash = (text: string) => {
+    let h = 2166136261;
+    for (const c of text) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+    return (h >>> 0).toString(36);
+  };
+  const newId = () => Math.random().toString(36).slice(2, 10).padEnd(8, "0");
+  const pickOf = (who: WatchWho, label: string) => Object.entries(who).find(([k]) => k.toLowerCase() === label)?.[1];
+  const nameOf = (who: WatchWho) => pickOf(who, "name") ?? Object.values(who).find((v): v is string => !!v) ?? "someone";
+  const firstName = (who: WatchWho) => (pickOf(who, "name") ?? "").trim().split(/\s+/)[0] || "there";
+  const isOpen = (i: Item) => i.status === "new" || i.status === "contacted";
+  const ICONS: Record<Status, string> = { new: "🆕", contacted: "📞", helped: "✅", told: "📨" };
+  const WORDS: Record<Status, string> = { new: "new", contacted: "contacted", helped: "helped", told: "told it is fixed" };
+  const findItem = (app: string, pid: string, pk: string) => Object.values(state.followups).find((i) => i.app === app && i.pid === pid && i.pk === pk);
+  const cleanWho = (raw: unknown): WatchWho => Object.fromEntries(Object.entries((raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>).slice(0, 12).map(([k, v]) => [clean(k, 40), clean(v, 200)])) as WatchWho;
+
+  // Who has had trouble, and with what, in the last 30 days: one entry per person per problem per day, so a bug that repeats all day counts once.
+  function remember(app: string, pid: string, day: string, pk: string) {
+    const list = ((state.seenp[app] ??= {})[pid] ??= []);
+    const entry = `${day}:${pk}`;
+    if (!list.includes(entry)) list.push(entry);
+    if (list.length > 60) list.shift();
+  }
+  const recent = (app: string, pid: string) => {
+    const since = dayOf(now() - 30 * DAY);
+    return (state.seenp[app]?.[pid] ?? []).filter((e) => e.slice(0, 10) >= since).length;
+  };
 
   // Takes in one report from an app (or from this monitor). Anything that is not shaped right is ignored.
   function ingest(raw: unknown) {
@@ -190,47 +226,68 @@ export function createMonitor(options: MonitorOptions = {}) {
       if (e.type === "event") {
         const ev = e as Extract<WatchEvent, { type: "event" }>;
         if (!["urgent", "problem", "note"].includes(ev.severity)) return;
-        const byApp = ((state.days[app] ??= {})[dayOf(at)] ??= {});
-        const key = clean(ev.key, 300);
+        const day = dayOf(at);
+        const byApp = ((state.days[app] ??= {})[day] ??= {});
+        // The problem's key can contain the error's own words, so only its fingerprint is kept.
+        const pk = hash(clean(ev.key, 300));
+        const key = pk;
         const bucket = (byApp[key] ??= Object.keys(byApp).length >= 100 ? (byApp["(other)"] ??= { t: "Other problems", s: ev.severity, n: 0, h: 0, ids: [] }) : { t: clean(ev.title, 160), s: ev.severity, n: 0, h: 0, ids: [] });
         bucket.n += 1;
         if (ev.held) bucket.h += 1;
         if (RANK[ev.severity] < RANK[bucket.s]) bucket.s = ev.severity;
-        const people = (state.people[app] ??= {});
         for (const p of Array.isArray(ev.people) ? ev.people.slice(0, 20) : []) {
           const id = clean(p?.id, 90);
           if (!id) continue;
           if (!bucket.ids.includes(id) && bucket.ids.length < 100) bucket.ids.push(id);
-          // Only a real problem leaves somebody to follow up. Somebody who is hit again after being followed up is open again.
+          remember(app, id, day, pk);
+          // Only a real problem makes a follow-up. Somebody hit again after they were helped is a new one.
           if (ev.severity === "note") continue;
-          const who = Object.fromEntries(Object.entries(p.who ?? {}).slice(0, 12).map(([k, v]) => [clean(k, 40), clean(v, 200)])) as WatchWho;
-          const known = people[id];
-          if (known) {
-            known.who = who;
-            if (known.done && at > known.done) {
-              known.done = undefined;
-              known.at = at;
-              known.title = bucket.t;
+          const who = cleanWho(p.who);
+          const found = findItem(app, id, pk);
+          if (found) {
+            found.who = who;
+            found.last = Math.max(found.last, at);
+            found.count += 1;
+            if (found.closedAt && at > found.closedAt) {
+              found.status = "new";
+              found.closedAt = undefined;
+              found.fixed = false;
             }
-          } else if (Object.keys(people).length < 500) people[id] = { who, at, title: bucket.t };
+          } else if (Object.keys(state.followups).length < 1000) {
+            const id2 = newId();
+            state.followups[id2] = { id: id2, app, pid: id, pk, who, title: bucket.t, tell: clean(ev.tell, 80) || undefined, first: at, last: at, count: 1, status: "new" };
+          }
         }
       } else if (e.type === "alert") {
         const a = e as Extract<WatchEvent, { type: "alert" }>;
         const id = clean(a.id, 16);
-        if (id && Array.isArray(a.ids)) state.alerts[id] = { app, ids: a.ids.slice(0, 200).map((x) => clean(x, 90)), at };
+        if (!id || !Array.isArray(a.ids)) return;
+        const pk = hash(clean(a.key, 300));
+        const ids = a.ids.slice(0, 200).map((x) => clean(x, 90));
+        state.alerts[id] = { app, pk, ids, people: (Array.isArray(a.people) ? a.people : []).slice(0, 20).map(cleanWho), at };
+        for (const pid of ids) remember(app, pid, dayOf(at), pk);
       } else if (e.type === "done") {
         const d = e as Extract<WatchEvent, { type: "done" }>;
-        for (const id of Array.isArray(d.ids) ? d.ids : []) {
-          const person = state.people[app]?.[clean(id, 90)];
-          if (person && !person.done) person.done = at;
-        }
+        for (const pid of Array.isArray(d.ids) ? d.ids : []) for (const i of Object.values(state.followups)) if (i.app === app && i.pid === clean(pid, 90) && isOpen(i)) close(i, "helped", at);
       }
     } catch {
       // A report that cannot be read is not worth a crash.
     }
   }
 
-  // Keeps the state from growing without end: two weeks of days, a month of people, 500 alerts.
+  function close(i: Item, status: "helped" | "told", at = now()) {
+    i.status = status;
+    i.closedAt = at;
+  }
+
+  // What the monitor answers an app just before it sends an alert.
+  const answerAlert = (raw: unknown): { muted: boolean; repeats: Record<string, number> } => {
+    const a = state.alerts[clean((raw as { id?: unknown })?.id, 16)];
+    if (!a) return { muted: false, repeats: {} };
+    return { muted: (state.mutes[a.app]?.[a.pk] ?? 0) > now(), repeats: Object.fromEntries(a.ids.map((id) => [id, recent(a.app, id)])) };
+  };
+
+  // Keeps the state from growing without end: two weeks of days, a month of history, and follow-ups only until 90 days after they were closed.
   function prune() {
     const t = now();
     const keep = new Set(Array.from({ length: 16 }, (_, i) => dayOf(t - i * DAY)));
@@ -238,12 +295,22 @@ export function createMonitor(options: MonitorOptions = {}) {
       for (const d of Object.keys(days)) if (!keep.has(d)) delete days[d];
       if (!Object.keys(days).length) delete state.days[app];
     }
-    for (const [app, people] of Object.entries(state.people)) {
-      for (const [id, p] of Object.entries(people)) if (t - p.at > 30 * DAY || (p.done && t - p.done > 14 * DAY)) delete people[id];
-      if (!Object.keys(people).length) delete state.people[app];
+    for (const [id, i] of Object.entries(state.followups)) if (i.closedAt && t - i.closedAt > 90 * DAY) delete state.followups[id];
+    const since = dayOf(t - 35 * DAY);
+    for (const [app, byPerson] of Object.entries(state.seenp)) {
+      for (const [pid, list] of Object.entries(byPerson)) {
+        const left = list.filter((e) => e.slice(0, 10) >= since);
+        if (left.length) byPerson[pid] = left;
+        else delete byPerson[pid];
+      }
+      if (!Object.keys(byPerson).length) delete state.seenp[app];
     }
-    const alerts = Object.entries(state.alerts);
-    for (const [id, a] of alerts) if (t - a.at > 14 * DAY) delete state.alerts[id];
+    for (const [app, byKey] of Object.entries(state.mutes)) {
+      for (const [pk, until] of Object.entries(byKey)) if (until < t) delete byKey[pk];
+      if (!Object.keys(byKey).length) delete state.mutes[app];
+    }
+    for (const [id, d] of Object.entries(state.drafts)) if (t - d.at > 7 * DAY) delete state.drafts[id];
+    for (const [id, a] of Object.entries(state.alerts)) if (t - a.at > 14 * DAY) delete state.alerts[id];
     const rest = Object.entries(state.alerts).sort((x, y) => x[1].at - y[1].at);
     for (const [id] of rest.slice(0, Math.max(0, rest.length - 500))) delete state.alerts[id];
   }
@@ -286,26 +353,251 @@ export function createMonitor(options: MonitorOptions = {}) {
     return undefined;
   }
 
-  // A tap on "Followed up" under an alert: everyone that alert named is marked, and the button goes away.
+  // ---- the bot: buttons under alerts, /followups, and the "it is fixed" message --------------------------------------------------
+
+  // Only Samuella's chat (and, if WATCHTOWER_ALLOWED_USERS names people, only those people in it) can use the bot. Anyone else gets no answer at all.
+  const allowedUsers = () => (options.allowedUsers ?? (process.env.WATCHTOWER_ALLOWED_USERS ?? "").split(",")).map((x) => String(x).trim()).filter(Boolean);
+  const mine = (chatId: unknown, userId: unknown) => !!chat() && String(chatId) === String(chat()) && (!allowedUsers().length || allowedUsers().includes(String(userId)));
+  const ago = (ms: number) => formatDuration(now() - ms);
+
+  const linkOf = (label: string, value?: string) => (value ? reach(label, value) ?? esc(value) : undefined);
+
+  // One follow-up as a short block for a list: who, how to reach them, what it was about, how long ago, and whether it keeps happening.
+  function itemLines(i: Item, n?: number): string {
+    const phone = pickOf(i.who, "phone");
+    const wa = pickOf(i.who, "whatsapp") ?? phone;
+    const repeat = recent(i.app, i.pid);
+    return [
+      `${n ? `${n}. ` : ""}${ICONS[i.status]} ${esc(nameOf(i.who))}${phone ? ` · ${linkOf("phone", phone)}` : ""}${wa && wa !== phone ? ` · ${linkOf("whatsapp", wa)}` : ""}`,
+      `${esc(i.title)} · ${ago(i.last)} ago${repeat >= 2 ? ` · problem number ${repeat} in 30 days` : ""}`,
+    ].join("\n");
+  }
+
+  const openItems = (app?: string) => Object.values(state.followups).filter((i) => isOpen(i) && (!app || i.app === app)).sort((a, b) => b.last - a.last);
+
+  function listFor(app: string): { text: string; markup?: unknown } {
+    const items = openItems(app);
+    if (!items.length) return { text: `<b>${esc(app)}</b> · 📋 OPEN FOLLOW-UPS\nNone. Everyone is looked after.` };
+    const shown = items.slice(0, 8);
+    return {
+      text: [`<b>${esc(app)}</b> · 📋 OPEN FOLLOW-UPS (${items.length})`, ...shown.map((i, n) => itemLines(i, n + 1)), items.length > shown.length ? `and ${items.length - shown.length} more` : "", "Tap a number to move it on."].filter(Boolean).join("\n\n").replace("\n\n\n", "\n\n"),
+      markup: { inline_keyboard: shown.map((i, n) => [{ text: `📱 ${n + 1} Contacted`, callback_data: `fc:${i.id}` }, { text: `✅ ${n + 1} Handled`, callback_data: `fh:${i.id}` }]) },
+    };
+  }
+
+  // What would be sent to people, for Samuella to read and approve before anything leaves.
+  function proposal(d: Draft): { text: string; markup: unknown } {
+    const items = d.items.map((id) => state.followups[id]).filter((i): i is Item => !!i && i.status !== "told");
+    const sample = items[0];
+    return {
+      text: [
+        `<b>${esc(d.app)}</b> · 🛠 FIXED, tell them?`,
+        `Marked fixed: ${esc(d.title)}`,
+        `${peopleWord(items.length)} can be messaged${d.skipped ? `; ${peopleWord(d.skipped)} ${d.skipped === 1 ? "has" : "have"} no number and ${d.skipped === 1 ? "is" : "are"} skipped` : ""}.`,
+        "The message each one gets (nothing is sent until you tap Send):",
+        sample ? `“${esc(d.text.replace(/\{name\}/g, firstName(sample.who)))}”` : esc(d.text),
+        `It goes from ${esc(d.app)}, by WhatsApp where they have it, else SMS.`,
+      ].join("\n"),
+      markup: { inline_keyboard: [[{ text: `✅ Send to ${peopleWord(items.length)}`, callback_data: `sd:${d.id}` }, { text: "✏️ Change the text", callback_data: `ed:${d.id}` }], [{ text: "Cancel", callback_data: `cx:${d.id}` }]] },
+    };
+  }
+
   async function tapped(update: unknown) {
-    const cb = (update as { callback_query?: { id?: string; data?: string; message?: { message_id?: number; chat?: { id?: number | string } } } })?.callback_query;
+    const u = update as { callback_query?: Record<string, any>; message?: Record<string, any> };
+    if (u?.message) return said(u.message);
+    const cb = u?.callback_query;
     if (!cb?.id) return;
-    const match = String(cb.data ?? "").match(/^fu:([a-z0-9]{4,16})$/);
-    if (!match || String(cb.message?.chat?.id) !== String(chat())) {
-      await tg("answerCallbackQuery", { callback_query_id: cb.id });
+    const toast = (text?: string) => tg("answerCallbackQuery", { callback_query_id: cb.id, ...(text ? { text } : {}) });
+    if (!mine(cb.message?.chat?.id, cb.from?.id)) {
+      await toast();
       return;
     }
+    const thread = cb.message?.message_thread_id as number | undefined;
+    const reply = (text: string, markup?: unknown) => tg("sendMessage", { chat_id: chat(), ...(thread ? { message_thread_id: thread } : {}), text, parse_mode: "HTML", disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) });
+    const data = String(cb.data ?? "");
     await load();
     await drainInbox();
-    const found = state.alerts[match[1] ?? ""];
-    if (!found) {
-      await tg("answerCallbackQuery", { callback_query_id: cb.id, text: "That alert is too old to mark." });
+    let m: RegExpMatchArray | null;
+
+    // The buttons under an alert: they act on the people that alert named.
+    if ((m = data.match(/^(ca|wa|op|mu|fx):([a-z0-9]{4,16})$/)) || (m = data.match(/^(st):([ch]):([a-z0-9]{4,16})$/))) {
+      const kind = m[1] as string;
+      const a = state.alerts[(kind === "st" ? m[3] : m[2]) as string];
+      if (!a) return void (await toast("That alert is too old for its buttons."));
+      if (kind === "ca" || kind === "wa" || kind === "op") {
+        const label = kind === "ca" ? "phone" : kind === "wa" ? "whatsapp" : "open";
+        const lines = a.people.flatMap((w) => {
+          const v = kind === "ca" ? pickOf(w, "phone") ?? pickOf(w, "whatsapp") : kind === "wa" ? pickOf(w, "whatsapp") ?? pickOf(w, "phone") : pickOf(w, "open");
+          return v ? [`${esc(nameOf(w))}: ${linkOf(label, v)}`] : [];
+        });
+        await toast(lines.length ? undefined : "Nothing to show for these people.");
+        if (lines.length) await reply([`${kind === "ca" ? "📞 Call" : kind === "wa" ? "💬 WhatsApp" : "🔗 Open in admin"} (tap):`, ...lines].join("\n"));
+        return;
+      }
+      if (kind === "mu") {
+        (state.mutes[a.app] ??= {})[a.pk] = now() + 3_600_000;
+        await save();
+        await toast("Muted for 1 hour. Everything is still counted for the digest.");
+        return;
+      }
+      if (kind === "st") {
+        const to: Status = m[2] === "c" ? "contacted" : "helped";
+        let n = 0;
+        for (const pid of a.ids) {
+          const i = findItem(a.app, pid, a.pk);
+          if (!i || !isOpen(i) || (to === "contacted" && i.status !== "new")) continue;
+          if (to === "helped") close(i, "helped");
+          else i.status = "contacted";
+          n += 1;
+        }
+        await save();
+        await toast(n ? `Marked ${WORDS[to]}: ${peopleWord(n)}.` : "Nothing to change.");
+        return;
+      }
+      // fx: the problem is fixed. Everyone it hit is marked, and Samuella is offered one message to all of them, to approve first.
+      const items = Object.values(state.followups).filter((i) => i.app === a.app && i.pk === a.pk && i.status !== "told");
+      for (const i of items) i.fixed = true;
+      const withNumber = items.filter((i) => /\d{5,}/.test(pickOf(i.who, "whatsapp") ?? pickOf(i.who, "phone") ?? ""));
+      const first = items[0];
+      if (!first) {
+        await toast("No follow-ups for this problem.");
+        return;
+      }
+      if (!withNumber.length) {
+        await save();
+        await toast("Marked fixed.");
+        await reply(`<b>${esc(a.app)}</b> · 🛠 FIXED\nMarked fixed: ${esc(first.title)}\n${peopleWord(items.length)} affected, but nobody has a phone number, so there is nobody to message.`);
+        return;
+      }
+      const d: Draft = { id: newId(), app: a.app, title: first.title, items: withNumber.map((i) => i.id), skipped: items.length - withNumber.length, text: `Hi {name}, the problem ${first.tell ?? "you ran into"} is fixed. Sorry for the trouble.`, state: "draft", at: now() };
+      state.drafts[d.id] = d;
+      await save();
+      await toast("Marked fixed. Read the message below, then send it.");
+      const p = proposal(d);
+      await reply(p.text, p.markup);
       return;
     }
-    ingest({ type: "done", app: found.app, ids: found.ids, at: now() });
+
+    // The buttons under a proposed message.
+    if ((m = data.match(/^(sd|ed|cx):([a-z0-9]{4,16})$/))) {
+      const d = state.drafts[m[2] as string];
+      if (!d || d.state !== "draft") return void (await toast(d?.state === "sent" ? "Already sent." : "That one is closed."));
+      if (m[1] === "cx") {
+        d.state = "cancelled";
+        d.text = "";
+        await save();
+        await toast("Cancelled. Nothing was sent.");
+        if (cb.message?.message_id) await tg("editMessageReplyMarkup", { chat_id: chat(), message_id: cb.message.message_id, reply_markup: { inline_keyboard: [] } });
+        return;
+      }
+      if (m[1] === "ed") {
+        const asked = await reply("Reply to this message with the new text. Use {name} where their first name goes. Nothing is sent until you tap Send on the new version.");
+        d.prompt = Number(asked?.result?.message_id) || undefined;
+        await save();
+        await toast("Reply to the message that just came.");
+        return;
+      }
+      await toast("Sending…");
+      await send(d, thread, cb.message?.message_id as number | undefined);
+      return;
+    }
+
+    // The buttons in /followups.
+    if ((m = data.match(/^f([ch]):([a-z0-9]{4,16})$/))) {
+      const i = state.followups[m[2] as string];
+      if (!i) return void (await toast("That one is gone."));
+      if (m[1] === "h") close(i, "helped");
+      else if (i.status === "new") i.status = "contacted";
+      await save();
+      await toast(`${nameOf(i.who)}: ${WORDS[i.status]}.`);
+      const view = listFor(i.app);
+      if (cb.message?.message_id) await tg("editMessageText", { chat_id: chat(), message_id: cb.message.message_id, text: view.text, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: view.markup ?? { inline_keyboard: [] } });
+      return;
+    }
+    await toast();
+  }
+
+  // A message in the chat: /followups, or a reply that gives the new text for a message waiting to be approved.
+  async function said(message: Record<string, any>) {
+    if (!mine(message.chat?.id, message.from?.id)) return;
+    const text = String(message.text ?? "").trim();
+    const thread = message.message_thread_id as number | undefined;
+    const reply = (html: string, markup?: unknown, to = thread) => tg("sendMessage", { chat_id: chat(), ...(to ? { message_thread_id: to } : {}), text: html, parse_mode: "HTML", disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) });
+    await load();
+    await drainInbox();
+    if (/^\/followups(@\w+)?(\s|$)/i.test(text)) {
+      const here = thread ? Object.entries(state.topics).find(([, id]) => id === thread)?.[0] : undefined;
+      const apps = here ? [here] : [...new Set(openItems().map((i) => i.app))].sort();
+      if (!apps.length) await reply("📋 No open follow-ups. Everyone is looked after.");
+      for (const app of apps) {
+        const view = listFor(app);
+        await reply(view.text, view.markup);
+      }
+      return;
+    }
+    const to = Number(message.reply_to_message?.message_id);
+    const d = Number.isInteger(to) ? Object.values(state.drafts).find((x) => x.prompt === to && x.state === "draft") : undefined;
+    if (d) {
+      if (text.length < 5 || text.length > 300) {
+        await reply("The text should be between 5 and 300 characters. Reply to the message again with a new one.");
+        return;
+      }
+      d.text = text;
+      d.prompt = undefined;
+      await save();
+      const p = proposal(d);
+      await reply(p.text, p.markup);
+    }
+  }
+
+  // Sends the approved text. The app does the sending (it has the WhatsApp or SMS account); the monitor gives it each person and the words.
+  async function send(d: Draft, thread?: number, messageId?: number) {
+    const say = (html: string) => tg("sendMessage", { chat_id: chat(), ...(thread ? { message_thread_id: thread } : {}), text: html, parse_mode: "HTML", disable_web_page_preview: true });
+    d.state = "sending";
+    const reg = state.registered[d.app];
+    let url = reg?.notify;
+    try {
+      url ??= reg?.url ? `${new URL(reg.url).origin}/api/watchtower/notify` : undefined;
+    } catch {
+      url = undefined;
+    }
+    const jobs = d.items.flatMap((id) => {
+      const i = state.followups[id];
+      if (!i || i.status === "told") return [];
+      return [{ id, who: i.who, channel: pickOf(i.who, "whatsapp") ? "whatsapp" : "sms", text: d.text.replace(/\{name\}/g, firstName(i.who)) }];
+    });
+    if (!url || !jobs.length) {
+      d.state = "draft";
+      await save();
+      await say(`<b>${esc(d.app)}</b> · ❗ NOT SENT\n${url ? "Everyone on the list has already been told." : `${esc(d.app)} has not registered with the monitor, so there is nowhere to send this from.`}`);
+      return;
+    }
+    let results: { id: string; ok: boolean; why?: string }[] = [];
+    let why = "";
+    try {
+      const res = await call(url, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": key() }, body: JSON.stringify({ jobs }), signal: AbortSignal.timeout(25_000) });
+      if (res.status === 404) why = `${d.app} cannot send messages yet: add app/api/watchtower/notify/route.ts (see the README, "Tell everyone it is fixed")`;
+      else if (!res.ok) why = `${d.app} answered ${res.status}`;
+      else results = ((await res.json()) as { results?: typeof results }).results ?? [];
+    } catch (e) {
+      why = `could not reach ${d.app} (${clean((e as Error)?.name, 40)})`;
+    }
+    const sent = results.filter((r) => r.ok);
+    for (const r of sent) {
+      const i = state.followups[r.id];
+      if (i) close(i, "told");
+    }
+    const failed = jobs.filter((j) => !sent.some((r) => r.id === j.id));
+    d.items = failed.map((j) => j.id);
+    d.state = failed.length ? "draft" : "sent";
+    if (!failed.length) d.text = ""; // the words are not kept once they have been sent
     await save();
-    await tg("answerCallbackQuery", { callback_query_id: cb.id, text: `Marked: ${found.ids.length} ${found.ids.length === 1 ? "person" : "people"} followed up.` });
-    if (cb.message?.message_id) await tg("editMessageReplyMarkup", { chat_id: chat(), message_id: cb.message.message_id, reply_markup: { inline_keyboard: [[{ text: "✅ Followed up", callback_data: "done" }]] } });
+    if (messageId && !failed.length) await tg("editMessageReplyMarkup", { chat_id: chat(), message_id: messageId, reply_markup: { inline_keyboard: [] } });
+    await say([
+      `<b>${esc(d.app)}</b> · ${failed.length ? "❗ PART SENT" : "📨 TOLD THEM IT IS FIXED"}`,
+      `Sent to ${sent.length} of ${jobs.length}: ${esc(sent.map((r) => firstName(state.followups[r.id]?.who ?? {})).join(", ") || "nobody")}.`,
+      ...(failed.length ? [why ? esc(why) : `Could not send to: ${esc(failed.map((j) => `${firstName(j.who)} (${results.find((r) => r.id === j.id)?.why ?? "no answer"})`).join(", "))}.`, "The same message is still waiting: tap Send on it to try again."] : []),
+    ].join("\n"));
   }
 
   // What broke in a set of days for one app: one line per kind of problem, worst first.
@@ -328,15 +620,15 @@ export function createMonitor(options: MonitorOptions = {}) {
   const times = (n: number) => (n === 1 ? "once" : `${n} times`);
   const peopleWord = (n: number) => `${n} ${n === 1 ? "person" : "people"}`;
 
-  // Follow-ups still waiting: the people a real problem hit, not yet marked as followed up, newest first.
-  const open = (app: string) => Object.entries(state.people[app] ?? {}).filter(([, p]) => !p.done).sort((a, b) => b[1].at - a[1].at);
+  // Follow-ups still waiting: the people a real problem hit and nobody has helped yet, newest first.
+  const open = (app: string) => openItems(app);
 
   // ---- 4. the morning digest, the daily line and the Monday summary ------------------------------------------------------------------
   async function morning(t: number) {
     const today = dayOf(t);
     const yesterday = dayOf(t - DAY);
     const quiet: string[] = [];
-    for (const app of [...new Set([...Object.keys(state.days), ...Object.keys(state.people)])].sort()) {
+    for (const app of [...new Set([...Object.keys(state.days), ...Object.values(state.followups).map((i) => i.app)])].sort()) {
       const sum = summed(app, [yesterday, today]);
       const waiting = open(app);
       if (!sum.total && !waiting.length) continue;
@@ -346,9 +638,10 @@ export function createMonitor(options: MonitorOptions = {}) {
         `What broke yesterday (${nice(yesterday)}) and overnight`,
         ...(sum.total ? ["What broke:", ...list, sum.kinds.length > 8 ? `and ${sum.kinds.length - 8} more kinds` : "", `Alerts that waited for this digest: ${sum.held}`, `People hit: ${sum.hit.size}`] : ["Nothing broke."]),
         waiting.length ? `Follow-ups still open (${waiting.length}):` : "Follow-ups still open: none",
-        ...waiting.slice(0, 8).map(([, p]) => `${whoLines(p.who).join("\n")}\n${esc(p.title)}\n`),
+        ...waiting.slice(0, 8).map((i) => `${itemLines(i)}\n`),
         waiting.length > 8 ? `and ${waiting.length - 8} more` : "",
-        waiting.length ? "Tap Followed up under an alert, or call followedUp() in the app, to close one." : "",
+        waiting.length ? "Move them on with the buttons under their alerts, or type /followups here." : "",
+        Object.keys(state.followups).length >= 1000 ? "❗ The follow-up list is full (1000). New people are not added until some are closed." : "",
       ];
       await watch.say(rows.join("\n"), { project: app });
     }
@@ -362,10 +655,10 @@ export function createMonitor(options: MonitorOptions = {}) {
     for (const app of Object.keys(state.days).sort()) {
       const sum = summed(app, days);
       if (!sum.total) continue;
-      const people = state.people[app] ?? {};
-      const hit = [...sum.hit].filter((id) => people[id]);
-      const followed = hit.filter((id) => people[id]?.done).length;
-      const still = hit.length - followed;
+      const mineItems = Object.values(state.followups).filter((i) => i.app === app);
+      const hit = [...sum.hit];
+      const still = hit.filter((id) => mineItems.some((i) => i.pid === id && isOpen(i))).length;
+      const followed = hit.filter((id) => mineItems.some((i) => i.pid === id) && !mineItems.some((i) => i.pid === id && isOpen(i))).length;
       const rows = [
         `<b>${esc(app)}</b> · 📅 WEEKLY SUMMARY`,
         `The week to ${nice(days[0] ?? "")}`,
@@ -605,11 +898,12 @@ export function createMonitor(options: MonitorOptions = {}) {
         const b = JSON.parse(text) as Record<string, unknown>;
         const name = clean(b.app);
         const address = clean(b.url, 300);
+        const notify = clean(b.notify, 300);
         if (!name || !/^https:\/\/([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(address)) return new Response(null, { status: 400 });
         await load();
         const known = state.registered[name]?.url === address || (options.apps ?? []).some((a) => a.name === name);
         if (!known && Object.keys(state.registered).length >= 200) return new Response(null, { status: 429 });
-        state.registered[name] = { url: address, at: now() };
+        state.registered[name] = { url: address, at: now(), ...(/^https:\/\/([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(notify) ? { notify } : {}) };
         if (!known && !(options.ignore ?? []).includes(name)) {
           await watch.announce({
             project: name,
@@ -630,7 +924,16 @@ export function createMonitor(options: MonitorOptions = {}) {
       if (/\/event$/.test(url.pathname)) {
         const text = await request.text();
         if (text.length > 20_000) return new Response(null, { status: 413 });
-        const item = JSON.parse(text) as unknown;
+        const item = JSON.parse(text) as { type?: string };
+        // An alert about to be sent asks two things (is this muted, has this person had trouble before), so it is applied at once and answered.
+        if (item?.type === "alert") {
+          await load();
+          await drainInbox();
+          ingest(item);
+          const answer = answerAlert(item);
+          await save();
+          return new Response(JSON.stringify(answer), { status: 200, headers: { "content-type": "application/json" } });
+        }
         if (options.store?.inbox) await options.store.inbox.add(item);
         else {
           await load();
@@ -662,7 +965,7 @@ export function createMonitor(options: MonitorOptions = {}) {
       }
       // Once: tells Telegram to send button taps here. POST with the key; the address is the monitor's own.
       if (/\/setup-telegram$/.test(url.pathname)) {
-        const answer = await tg("setWebhook", { url: `${url.origin}${url.pathname.replace(/\/setup-telegram$/, "")}/telegram`, secret_token: secret, allowed_updates: ["callback_query"] });
+        const answer = await tg("setWebhook", { url: `${url.origin}${url.pathname.replace(/\/setup-telegram$/, "")}/telegram`, secret_token: secret, allowed_updates: ["callback_query", "message"] });
         return new Response(answer?.ok ? "Telegram will now send button taps here." : "Telegram refused. Is TELEGRAM_BOT_TOKEN set on the monitor?", { status: answer?.ok ? 200 : 502 });
       }
       if (/\/provider$/.test(url.pathname)) {

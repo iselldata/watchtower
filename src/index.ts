@@ -51,7 +51,10 @@ export interface WatchtowerOptions {
   // that no longer exists. Apps do not set these.
   topicFor?: (project: string) => number | undefined | Promise<number | undefined>;
   topicGone?: (project: string, id: number) => void;
-  recorder?: (event: WatchEvent) => void | Promise<void>;
+  recorder?: (event: WatchEvent) => void | AlertAnswer | Promise<void | AlertAnswer>;
+  // Where the monitor sends "it is fixed" messages for this app (see notifyHandler). Default: WATCHTOWER_NOTIFY_URL, else
+  // https://<the app's production address>/api/watchtower/notify.
+  notifyUrl?: string;
   // For tests: the clock (ms) used for quiet hours.
   now?: () => number;
   // For tests: stands in for fetch when talking to Telegram.
@@ -66,9 +69,16 @@ export type Severity = "urgent" | "problem" | "note";
 
 // What an app tells the monitor each time something happens, so the digests can say what broke, how many were hit and who still needs a call.
 export type WatchEvent =
-  | { type: "event"; app: string; key: string; title: string; severity: Severity; kind: string; held: boolean; at: number; people: { id: string; who: WatchWho }[] }
-  | { type: "alert"; app: string; id: string; ids: string[]; at: number }
+  | { type: "event"; app: string; key: string; title: string; tell?: string; severity: Severity; kind: string; held: boolean; at: number; people: { id: string; who: WatchWho }[] }
+  | { type: "alert"; app: string; id: string; key: string; ids: string[]; people: WatchWho[]; at: number }
   | { type: "done"; app: string; ids: string[]; at: number };
+
+// What the monitor answers when an alert is about to be sent: whether somebody muted this problem, and how many problems in the last
+// 30 days each listed person has had (this one included), so the alert can say "third problem in 30 days".
+export interface AlertAnswer {
+  muted?: boolean;
+  repeats?: Record<string, number>;
+}
 
 // A person an alert is about: short labelled text values, for example { Name, Role, Shop, Phone, WhatsApp, Email, Account, Open }.
 // In Telegram, Phone is a tap-to-call link, WhatsApp and Open are links and Email is a mailto link; everything else is plain text.
@@ -84,6 +94,9 @@ export type WatchExtra = Record<string, unknown> & {
   affected?: WatchWho[];
   // How much this alert matters: "urgent", "problem" or "note". Without it Watchtower guesses from the error (see Severity).
   severity?: Severity;
+  // How to name the problem to the customer if you later tell them it is fixed: "with your order messages" gives "the problem with your order
+  // messages is fixed". Short words of your own, never anything a customer typed.
+  tell?: string;
   // Sets the Where block exactly. Whatever is left out is filled in from the report's `where`, the request and the stack.
   where?: WatchPlace | string;
 };
@@ -116,6 +129,8 @@ export interface Explanation {
   status?: WatchStatus;
   // How much it matters. Default: worked out from the status, and raised to urgent for sign in, payments and messages.
   severity?: Severity;
+  // How to name this problem to the customer in "it is fixed" messages, for example "with your order messages".
+  tell?: string;
   todo?: string;
 }
 
@@ -240,7 +255,7 @@ function idOf(who: WatchWho): string | undefined {
 }
 
 // A value that is a way to reach the person becomes a tappable link, when it looks right; otherwise it is plain text.
-function reach(label: string, value: string): string | undefined {
+export function reach(label: string, value: string): string | undefined {
   const name = label.toLowerCase();
   const digits = value.replace(/[^\d+]/g, "").replace(/(?!^)\+/g, "");
   const web = /^https?:\/\/[^\s<>"]+$/i.test(value);
@@ -308,6 +323,34 @@ const CRITICAL_TEXT = /paystack|stripe|flutterwave|payment|\botp\b|sign.?in|log.
 function guessSeverity(kind: Kind, status: WatchStatus, where: string, page: string, message: string): Severity {
   if (kind === "slow" || kind === "rejected" || status === "blip" || status === "info") return "note";
   return CRITICAL_PLACE.test(`${where} ${page}`) || CRITICAL_TEXT.test(message) ? "urgent" : "problem";
+}
+
+const ORDINAL: Record<number, string> = { 2: "Second", 3: "Third", 4: "Fourth", 5: "Fifth", 6: "Sixth", 7: "Seventh", 8: "Eighth", 9: "Ninth", 10: "Tenth" };
+
+// The buttons under an alert that names people (Telegram allows web links in buttons, not phone links, so Call sends the numbers as a message).
+function keyboardFor(id: string, people: WatchWho[], severity: Severity): unknown {
+  if (!people.length) return undefined;
+  const wa = (w: WatchWho) => {
+    const v = pick(w, "whatsapp");
+    if (v && /^https?:\/\/[^\s<>"]+$/i.test(v)) return v;
+    const d = (v ?? pick(w, "phone") ?? "").replace(/\D/g, "");
+    return d.length >= 7 ? `https://wa.me/${d}` : undefined;
+  };
+  const open = (w: WatchWho) => {
+    const v = pick(w, "open");
+    return v && /^https:\/\/[^\s<>"]+$/i.test(v) ? v : undefined;
+  };
+  const rows: unknown[][] = [];
+  const top: unknown[] = [];
+  if (people.some((w) => /\d{5,}/.test(pick(w, "phone") ?? pick(w, "whatsapp") ?? ""))) top.push({ text: "📞 Call", callback_data: `ca:${id}` });
+  const was = people.map(wa).filter((x): x is string => !!x);
+  if (was.length) top.push(people.length === 1 ? { text: "💬 WhatsApp", url: was[0] } : { text: "💬 WhatsApp", callback_data: `wa:${id}` });
+  const opens = people.map(open).filter((x): x is string => !!x);
+  if (opens.length) top.push(people.length === 1 ? { text: "🔗 Open in admin", url: opens[0] } : { text: "🔗 Open in admin", callback_data: `op:${id}` });
+  if (top.length) rows.push(top);
+  if (severity !== "note") rows.push([{ text: "📱 Contacted", callback_data: `st:c:${id}` }, { text: "✅ Handled", callback_data: `st:h:${id}` }, { text: "🛠 Fixed", callback_data: `fx:${id}` }]);
+  rows.push([{ text: "🔕 Mute 1 hour", callback_data: `mu:${id}` }]);
+  return { inline_keyboard: rows };
 }
 
 const SEVERITIES: Severity[] = ["urgent", "problem", "note"];
@@ -540,6 +583,25 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     }
   }
 
+  // Asks the monitor something and waits a moment for the answer: whether this alert is muted, and how often these people have had trouble.
+  // Without an answer the alert is simply sent.
+  async function ask(event: WatchEvent): Promise<AlertAnswer | undefined> {
+    try {
+      if (options.recorder) {
+        const got = await Promise.race([Promise.resolve(options.recorder(event)), new Promise<undefined>((done) => setTimeout(() => done(undefined), 2500))]);
+        return got && typeof got === "object" ? (got as AlertAnswer) : undefined;
+      }
+      const base = monitorBase();
+      if (!base || !monitorKey()) return undefined;
+      const res = await send(`${base}/event`, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": monitorKey() }, body: JSON.stringify(event), signal: AbortSignal.timeout(2500) });
+      if (!res || res.ok === false) return undefined;
+      const body = (await res.json()) as AlertAnswer;
+      return body && typeof body === "object" ? body : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   // One topic per app in a group with topics. Asked of the monitor once and remembered; where the monitor cannot be asked, or the chat has
   // no topics, alerts simply go to the main chat.
   const topics = new Map<string, { id?: number; until: number }>();
@@ -589,12 +651,12 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
   async function deliver(html: string, o: { thread?: number; project?: string; markup?: unknown } = {}): Promise<{ ok: boolean; retry: boolean; why: string }> {
     const t = token();
     const c = chat();
-    const attempt = async (text: string, parse: boolean, thread?: number) => {
+    const attempt = async (text: string, parse: boolean, thread?: number, markup: unknown = o.markup) => {
       try {
         const res = await send(`https://api.telegram.org/bot${t}/sendMessage`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chat_id: c, text, ...(parse ? { parse_mode: "HTML" } : {}), ...(thread ? { message_thread_id: thread } : {}), ...(o.markup ? { reply_markup: o.markup } : {}), disable_web_page_preview: true }),
+          body: JSON.stringify({ chat_id: c, text, ...(parse ? { parse_mode: "HTML" } : {}), ...(thread ? { message_thread_id: thread } : {}), ...(markup ? { reply_markup: markup } : {}), disable_web_page_preview: true }),
           signal: AbortSignal.timeout(4000),
         });
         if (!(res && res.ok === false)) return { ok: true, retry: false, why: "", threw: false, status: 200 };
@@ -606,9 +668,12 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     const first = await attempt(html, true, o.thread);
     if (first.ok || first.threw) return first;
     const second = await attempt(plainOf(html).slice(0, 4000), false, o.thread);
-    if (second.ok || second.threw || !o.thread || second.status !== 400) return second;
+    if (second.ok || second.threw || second.status !== 400) return second;
+    // Still refused: a button Telegram does not like must never cost the alert, so it goes without; and a topic that is gone, to the main chat.
+    const third = o.markup ? await attempt(plainOf(html).slice(0, 4000), false, o.thread, undefined) : second;
+    if (third.ok || third.threw || !o.thread || third.status !== 400) return third;
     topicBad(o.project, o.thread);
-    return attempt(plainOf(html).slice(0, 4000), false);
+    return attempt(plainOf(html).slice(0, 4000), false, undefined, undefined);
   }
 
   // An alert that could not be delivered is never lost quietly: it is written to the logs (search for [undelivered]) with its whole text,
@@ -684,7 +749,10 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
   const newId = () => Math.random().toString(36).slice(2, 10).padEnd(8, "0");
   const tracked = () => !!options.recorder || canKeep();
 
-  function tell(kind: Kind, fields: Record<string, unknown>, people: { who?: WatchWho; affected?: WatchWho[]; place?: WatchPlace; severity?: Severity } = {}) {
+  // A person's identity from what the app gave: Account, else Phone, else the first words that name them.
+  const whoId = (w: WatchWho) => idOf(w) ?? (textOf(w) ? `t:${textOf(w).toLowerCase().slice(0, 80)}` : undefined);
+
+  function tell(kind: Kind, fields: Record<string, unknown>, people: { who?: WatchWho; affected?: WatchWho[]; place?: WatchPlace; severity?: Severity; tell?: string } = {}) {
     if (!token() || !chat()) return;
     // Started at once, inside the request that caused the problem, so who() can still read that request.
     const work = (async () => {
@@ -713,10 +781,12 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
         const severity = asSeverity(people.severity) ?? asSeverity(known?.severity)
           ?? asSeverity(options.severity?.({ kind, where: cut(fields.where, 200), message: cut(fields.message, 400), status: base }))
           ?? guessSeverity(kind, base, cut(fields.where, 200), cut(fields.page, 200), cut(fields.message, 400));
-        const title = kind === "slow" ? `Slow: ${where}` : kind === "rejected" ? `A form was turned away: ${where}` : `${cut(known?.means ?? fields.message ?? "An error", 110)}${where ? ` (${where})` : ""}`;
+        // What the monitor keeps about the problem is never the error's own words (they can carry what somebody typed): the explanation, or the kind and the route.
+        const title = kind === "slow" ? `Slow: ${where}` : kind === "rejected" ? `A form was turned away: ${where}` : `${cut(known?.means ?? `${cut(fields.name, 40) || (kind === "browser" ? "Page crash" : "Error")} in ${where || found || "the app"}`, 140)}`;
+        const customerWords = cut(people.tell ?? known?.tell, 80) || undefined;
         // Every time it happens it is written down with the monitor, so the digests can count it, sent or not.
         const quiet = severity !== "urgent" && quietNow() && canKeep();
-        record({ type: "event", app: app(), key, title: cut(title, 160), severity, kind, held: quiet, at: clockNow(), people: persons.flatMap((p) => { const id = personId(p); return id ? [{ id, who: p.who }] : []; }).slice(0, 20) });
+        record({ type: "event", app: app(), key, title: cut(title, 160), tell: customerWords, severity, kind, held: quiet, at: clockNow(), people: persons.flatMap((p) => { const id = personId(p); return id ? [{ id, who: p.who }] : []; }).slice(0, 20) });
         // At night only urgent ones are sent at once. The rest wait, counted, for the morning digest.
         if (quiet) {
           stats.held += 1;
@@ -759,20 +829,35 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
         const heldLine = turn.held > 0
           ? `Also happened ${turn.held} more time${turn.held === 1 ? "" : "s"} since the last message${turn.legacy.length ? `, to: ${esc(turn.legacy.join(" | "))}` : ""}.`
           : "";
-        // A button under an alert that names people, to say they have been followed up. It needs the monitor, which keeps the answer.
-        const listed = [...persons.flatMap((p) => { const id = personId(p); return id ? [id] : []; }), ...turn.pending.flatMap((w) => { const id = idOf(w) ?? (textOf(w) ? `t:${textOf(w).toLowerCase().slice(0, 80)}` : undefined); return id ? [id] : []; })];
-        const button = severity !== "note" && listed.length && tracked() ? newId() : undefined;
-        if (button) record({ type: "alert", app: app(), id: button, ids: listed.slice(0, 200), at: clockNow() });
+        // Asked of the monitor just before sending: is this problem muted, and has this person had trouble before? It also gives the alert its
+        // id, which the buttons under it carry.
+        const listedWho = [...persons.map((p) => p.who), ...turn.pending];
+        let repeats: Record<string, number> = {};
+        let buttonId: string | undefined;
+        if (tracked()) {
+          buttonId = newId();
+          const answer = await ask({ type: "alert", app: app(), id: buttonId, key, ids: listedWho.flatMap((w) => { const id = whoId(w); return id ? [id] : []; }).slice(0, 200), people: listedWho.slice(0, 20), at: clockNow() });
+          if (answer?.muted) {
+            stats.counted += 1;
+            return;
+          }
+          repeats = answer?.repeats ?? {};
+        }
+        // Somebody who has had trouble before is said so, so they get extra care.
+        const mark = (w: WatchWho): WatchWho => {
+          const n = repeats[whoId(w) ?? ""];
+          return n && n >= 2 ? { ...w, Repeat: `${ORDINAL[n] ?? `${n}th`} problem in 30 days, needs extra care` } : w;
+        };
         await post(fit([
           `<b>${esc(app())}</b> · ${status}`,
           label,
           turn.again ? "Same problem again, to someone new." : "",
           ...plain.map(esc),
-          ...peopleRows({ who, affected, pending: turn.pending, more: turn.more }),
+          ...peopleRows({ who: who ? mark(who) : undefined, affected: affected.map(mark), pending: turn.pending.map(mark), more: turn.more }),
           ...placeRows({ app: set.App ?? `${app()}${vercelEnv ? ` (${vercelEnv})` : ""}${sha ? ` ${sha.slice(0, 7)}` : ""}`, page, others, feature: set.Feature ?? (where || undefined), code }),
           ...howRows,
           heldLine,
-        ], fields.stack), { markup: button ? { inline_keyboard: [[{ text: "✅ Followed up", callback_data: `fu:${button}` }]] } : undefined });
+        ], fields.stack), { markup: buttonId && listedWho.length ? keyboardFor(buttonId, listedWho, severity) : undefined });
       } catch {
         // Reporting must never throw.
       }
@@ -781,7 +866,7 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     void work;
   }
 
-  function line(kind: Kind, fields: Record<string, unknown>, people?: { who?: WatchWho; affected?: WatchWho[]; place?: WatchPlace; severity?: Severity }, told: Record<string, unknown> = fields) {
+  function line(kind: Kind, fields: Record<string, unknown>, people?: { who?: WatchWho; affected?: WatchWho[]; place?: WatchPlace; severity?: Severity; tell?: string }, told: Record<string, unknown> = fields) {
     let out: string;
     try {
       out = `[${kind}] ${JSON.stringify(fields)}`;
@@ -802,13 +887,13 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
   function reportError(where: string, error: unknown, extra: WatchExtra = {}) {
     try {
       const e = error instanceof Error ? error : new Error(cut(error, 300));
-      const { who, affected, severity, where: placeRaw, ...rest } = (extra && typeof extra === "object" ? extra : {}) as WatchExtra;
+      const { who, affected, severity, tell, where: placeRaw, ...rest } = (extra && typeof extra === "object" ? extra : {}) as WatchExtra;
       const mine = cleanWho(who);
       const place = cleanPlace(placeRaw);
       if (placeRaw !== undefined && !place && typeof placeRaw === "string") (rest as Record<string, unknown>).where = placeRaw;
       const others = Array.isArray(affected) ? affected.slice(0, 200).map(cleanWho).filter((w): w is WatchWho => !!w) : [];
       const base = { where, name: e.name, message: cut(e.message, 400), digest: (error as { digest?: string } | null)?.digest, stack: cut(e.stack, 1200) };
-      line("error", { ...base, ...rest, ...(mine ? { who: mine } : {}), ...(others.length ? { affected: others } : {}), ...(place ? { place } : {}) }, { who: mine, affected: others, place, severity: asSeverity(severity) }, base);
+      line("error", { ...base, ...rest, ...(mine ? { who: mine } : {}), ...(others.length ? { affected: others } : {}), ...(place ? { place } : {}) }, { who: mine, affected: others, place, severity: asSeverity(severity), tell: typeof tell === "string" ? tell : undefined }, base);
     } catch {
       // Reporting must never throw.
     }
@@ -1066,7 +1151,7 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
       const res = await send(`${base.replace(/\/$/, "")}/register`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-watchtower-key": options.monitorKey ?? env("WATCHTOWER_MONITOR_KEY") ?? "" },
-        body: JSON.stringify({ app: name, url }),
+        body: JSON.stringify({ app: name, url, notify: options.notifyUrl ?? env("WATCHTOWER_NOTIFY_URL") ?? (host ? `https://${host}/api/watchtower/notify` : undefined) }),
         signal: AbortSignal.timeout(4000),
       });
       return !(res && res.ok === false);
@@ -1074,6 +1159,43 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
       registered = false;
       return false;
     }
+  }
+
+  // "Tell everyone it is fixed": the monitor sends the app a short text for each affected person, once Samuella has approved it in Telegram,
+  // and the app sends it with its own WhatsApp or SMS. Put this in app/api/watchtower/notify/route.ts:
+  //   export const POST = notifyHandler(async ({ who, text, channel }) => { await sendWhatsApp(who.WhatsApp ?? who.Phone, text); });
+  // `channel` is "whatsapp" when the person has a WhatsApp number, else "sms". Throw to say it could not be sent. Only the monitor, with the
+  // shared key, can call it, and it sends nothing it was not given.
+  function notifyHandler(sender: (job: { who: WatchWho; text: string; channel: "whatsapp" | "sms"; app: string }) => void | Promise<void>) {
+    return async (request: Request): Promise<Response> => {
+      try {
+        const given = request.headers.get("x-watchtower-key") ?? "";
+        const secret = monitorKey();
+        if (!secret || given.length !== secret.length || [...given].reduce((d, c, i) => d | (c.charCodeAt(0) ^ secret.charCodeAt(i)), 0) !== 0) return new Response(null, { status: 401 });
+        const text = await request.text();
+        if (text.length > 60_000) return new Response(null, { status: 413 });
+        const body = JSON.parse(text) as { jobs?: { id?: string; who?: unknown; text?: unknown; channel?: unknown }[] };
+        const results: { id: string; ok: boolean; why?: string }[] = [];
+        for (const job of (body.jobs ?? []).slice(0, 50)) {
+          const id = cut(job.id, 40);
+          const who = cleanWho(job.who);
+          const words = cut(job.text, 400).trim();
+          if (!who || !words) {
+            results.push({ id, ok: false, why: "nothing to send" });
+            continue;
+          }
+          try {
+            await sender({ who, text: words, channel: job.channel === "sms" ? "sms" : "whatsapp", app: app() });
+            results.push({ id, ok: true });
+          } catch (e) {
+            results.push({ id, ok: false, why: cut((e as Error)?.message ?? e, 120) });
+          }
+        }
+        return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+      } catch {
+        return new Response(null, { status: 400 });
+      }
+    };
   }
 
   // Provider health: what hurts customers before an error shows it. Each check has a state, "ok", "warning" or "problem", and an alert goes
@@ -1141,9 +1263,9 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     return reportProvider(provider, o.check ?? "API key", state, days <= 0 ? `The key expired on ${new Date(at).toISOString().slice(0, 10)}.` : `The key expires in ${days} day${days === 1 ? "" : "s"}, on ${new Date(at).toISOString().slice(0, 10)}.`, o);
   };
 
-  return { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, announce, say, followedUp, flush: drain, providerStates, queue, register };
+  return { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, announce, say, followedUp, notifyHandler, flush: drain, providerStates, queue, register };
 }
 
 // The one most apps need, reading its keys from the environment.
 const watchtower = createWatchtower();
-export const { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, register, followedUp } = watchtower;
+export const { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, register, followedUp, notifyHandler } = watchtower;

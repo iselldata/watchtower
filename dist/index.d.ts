@@ -27,7 +27,8 @@ interface WatchtowerOptions {
     topicId?: number;
     topicFor?: (project: string) => number | undefined | Promise<number | undefined>;
     topicGone?: (project: string, id: number) => void;
-    recorder?: (event: WatchEvent) => void | Promise<void>;
+    recorder?: (event: WatchEvent) => void | AlertAnswer | Promise<void | AlertAnswer>;
+    notifyUrl?: string;
     now?: () => number;
     fetch?: typeof fetch;
 }
@@ -37,6 +38,7 @@ type WatchEvent = {
     app: string;
     key: string;
     title: string;
+    tell?: string;
     severity: Severity;
     kind: string;
     held: boolean;
@@ -49,7 +51,9 @@ type WatchEvent = {
     type: "alert";
     app: string;
     id: string;
+    key: string;
     ids: string[];
+    people: WatchWho[];
     at: number;
 } | {
     type: "done";
@@ -57,12 +61,17 @@ type WatchEvent = {
     ids: string[];
     at: number;
 };
+interface AlertAnswer {
+    muted?: boolean;
+    repeats?: Record<string, number>;
+}
 type WatchWho = Record<string, string | undefined>;
 type Who = WatchWho;
 type WatchExtra = Record<string, unknown> & {
     who?: WatchWho;
     affected?: WatchWho[];
     severity?: Severity;
+    tell?: string;
     where?: WatchPlace | string;
 };
 interface WatchPlace {
@@ -78,6 +87,7 @@ interface Explanation {
     means: string;
     status?: WatchStatus;
     severity?: Severity;
+    tell?: string;
     todo?: string;
 }
 declare const KNOWN: Explanation[];
@@ -87,6 +97,7 @@ interface Issue {
 }
 declare const cut: (text: unknown, max: number) => string;
 declare const esc: (text: string) => string;
+declare function reach(label: string, value: string): string | undefined;
 declare const whoLines: (who: WatchWho) => string[];
 declare const LEVEL: Record<WatchStatus, string>;
 declare function parseDuration(value: unknown, fallback: number): number;
@@ -182,6 +193,12 @@ declare function createWatchtower(options?: WatchtowerOptions): {
         project?: string;
     }) => Promise<void>;
     followedUp: (who: WatchWho | WatchWho[]) => Promise<boolean>;
+    notifyHandler: (sender: (job: {
+        who: WatchWho;
+        text: string;
+        channel: "whatsapp" | "sms";
+        app: string;
+    }) => void | Promise<void>) => (request: Request) => Promise<Response>;
     flush: () => Promise<void>;
     providerStates: Map<string, ProviderState>;
     queue: {
@@ -266,5 +283,11 @@ declare const register: (o?: {
     url?: string;
 }) => Promise<boolean>;
 declare const followedUp: (who: WatchWho | WatchWho[]) => Promise<boolean>;
+declare const notifyHandler: (sender: (job: {
+    who: WatchWho;
+    text: string;
+    channel: "whatsapp" | "sms";
+    app: string;
+}) => void | Promise<void>) => (request: Request) => Promise<Response>;
 
-export { type Explanation, type Issue, KNOWN, type Kind, LEVEL, type ProviderState, SEVERITY_LABEL, type Severity, type WatchEvent, type WatchExtra, type WatchPlace, type WatchStatus, type WatchWho, type WatchtowerOptions, type Who, checkIn, clock, createWatchtower, cut, esc, fit, followedUp, formatDuration, handleBrowserErrorReport, handleErrorReportTest, healthCheck, onRequestError, parseDuration, providerBalance, providerKeyExpiry, providerSender, register, reportBrowserError, reportError, reportProvider, reportRejected, reportSlow, sendDigest, setWho, timed, timedHandler, watchConsole, whoLines };
+export { type AlertAnswer, type Explanation, type Issue, KNOWN, type Kind, LEVEL, type ProviderState, SEVERITY_LABEL, type Severity, type WatchEvent, type WatchExtra, type WatchPlace, type WatchStatus, type WatchWho, type WatchtowerOptions, type Who, checkIn, clock, createWatchtower, cut, esc, fit, followedUp, formatDuration, handleBrowserErrorReport, handleErrorReportTest, healthCheck, notifyHandler, onRequestError, parseDuration, providerBalance, providerKeyExpiry, providerSender, reach, register, reportBrowserError, reportError, reportProvider, reportRejected, reportSlow, sendDigest, setWho, timed, timedHandler, watchConsole, whoLines };

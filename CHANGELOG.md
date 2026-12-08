@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.6.0
+
+Following up with customers.
+
+### For apps
+
+Update the package. Alerts that name people now have buttons and carry a hidden id; nothing else changes.
+
+- **To be able to tell people it is fixed:** add `app/api/watchtower/notify/route.ts`: `export const POST = notifyHandler(async ({ who, text, channel }) => { ... });` (from `@demonbloodx2/watchtower/next`),
+  sending with the app's own WhatsApp or SMS. Add `tell: "with your order messages"` to alerts (or to `explain` entries) to name the problem in plain words.
+- Put what to reach a person by in `who`: `Phone`, `WhatsApp` (a number or a link), `Open` (an https link to their page in the admin), `Name`. Never anything a customer typed.
+- New: `notifyHandler`, `followedUp(who)` (also marks open follow-ups helped), `extra.tell`, `Explanation.tell`, option `notifyUrl`.
+
+### For the monitor
+
+Redeploy it, then run `POST <monitor>/api/watchtower/setup-telegram` again (it now listens for messages too, for `/followups`).
+Optional: `WATCHTOWER_ALLOWED_USERS` to limit the bot to certain Telegram users.
+
+### Also in this version
+
+- **Buttons** on every alert that names people: Call, WhatsApp, Open in admin, Contacted, Handled, Fixed, Mute 1 hour. A refused button never costs the alert.
+- **Follow-ups** with statuses (new, contacted, helped, told), `/followups`, and the same list in the morning digest. Replaces the 0.5.0 "Followed up" button.
+- **"It is fixed" message** to everyone a problem hit, from the app, approved by Samuella first, every time, with an editable text.
+- **Repeat people:** "Third problem in 30 days, needs extra care" in the alert.
+- **Mute 1 hour** per problem, checked just before an alert is sent.
+- **Privacy:** only the configured chat can use the bot; follow-ups are deleted 90 days after they are closed; the monitor no longer keeps an error's own words (only its explanation, or kind and route).
+
 ## 0.5.0
 
 Fewer, better alerts.
