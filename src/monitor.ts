@@ -33,6 +33,10 @@ export interface MonitorStore {
   // Where what the apps report is put first, one entry at a time, so two reports at once never overwrite each other. The next check reads
   // them all (take must hand each entry to one caller only). Without it, a report is applied to the whole state and saved at once.
   inbox?: { add(item: unknown): void | Promise<void>; take(): unknown[] | Promise<unknown[]> };
+  // Things that must happen once even when several servers start at the same moment (making an app's topic, announcing a new app).
+  // `claim` is atomic: it answers true to exactly one caller until `ttlMs` has passed. `get` and `set` keep one small value for a key.
+  // Without it two servers can each make a topic for the same app, so give it one wherever more than one server can run.
+  shared?: { claim(key: string, ttlMs: number): boolean | Promise<boolean>; get(key: string): string | undefined | Promise<string | undefined>; set(key: string, value: string | undefined): void | Promise<void> };
 }
 
 export interface MonitorOptions extends WatchtowerOptions {
@@ -124,6 +128,7 @@ export function createMonitor(options: MonitorOptions = {}) {
     topicFor: (name) => topicFor(name),
     topicGone: (name, id) => {
       if (state.topics?.[name] === id) delete state.topics[name];
+      void options.store?.shared?.set(`topic:${name}`, undefined);
     },
   });
 
@@ -336,16 +341,43 @@ export function createMonitor(options: MonitorOptions = {}) {
 
   // One topic per app, named after it, made the first time the app is heard from. A chat without topics keeps everything in one place;
   // that is looked at again an hour later, so turning topics on in the group is enough.
-  async function topicFor(name: string): Promise<number | undefined> {
-    if (!name || name === "Watchtower" || !token() || !chat()) return undefined;
+  // Several servers can ask at the same moment (an app starting on many of them at once), so only one may make it: the others wait for it.
+  const announced = new Set<string>();
+  const making = new Map<string, Promise<number | undefined>>();
+  const topicKey = (name: string) => `topic:${name}`;
+  function topicFor(name: string): Promise<number | undefined> {
+    if (!name || name === "Watchtower" || !token() || !chat()) return Promise.resolve(undefined);
     const have = state.topics?.[name];
-    if (have) return have;
-    if (state.topicsOff && now() < state.topicsOff) return undefined;
+    if (have) return Promise.resolve(have);
+    if (state.topicsOff && now() < state.topicsOff) return Promise.resolve(undefined);
+    let work = making.get(name);
+    if (!work) {
+      work = makeTopic(name).finally(() => making.delete(name));
+      making.set(name, work);
+    }
+    return work;
+  }
+  async function makeTopic(name: string): Promise<number | undefined> {
+    const shared = options.store?.shared;
+    if (shared) {
+      const stored = Number(await shared.get(topicKey(name)));
+      if (Number.isInteger(stored) && stored > 1) return ((state.topics ??= {})[name] = stored);
+      if (!(await shared.claim(`${topicKey(name)}:making`, 30_000))) {
+        // Another server is making it: wait for it, and use its topic.
+        for (let i = 0; i < 20; i++) {
+          await new Promise((done) => setTimeout(done, 300));
+          const got = Number(await shared.get(topicKey(name)));
+          if (Number.isInteger(got) && got > 1) return ((state.topics ??= {})[name] = got);
+        }
+        return undefined; // this alert goes to the main chat; the next one finds the topic
+      }
+    }
     const made = await tg("createForumTopic", { chat_id: chat(), name: name.slice(0, 128) });
     const id = Number(made?.result?.message_thread_id);
     if (made?.ok && Number.isInteger(id)) {
       (state.topics ??= {})[name] = id;
       state.topicsOff = undefined;
+      await shared?.set(topicKey(name), String(id));
       return id;
     }
     state.topicsOff = now() + 3_600_000;
@@ -904,7 +936,10 @@ export function createMonitor(options: MonitorOptions = {}) {
         const known = state.registered[name]?.url === address || (options.apps ?? []).some((a) => a.name === name);
         if (!known && Object.keys(state.registered).length >= 200) return new Response(null, { status: 429 });
         state.registered[name] = { url: address, at: now(), ...(/^https:\/\/([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(notify) ? { notify } : {}) };
-        if (!known && !(options.ignore ?? []).includes(name)) {
+        // Told once, even when the app starts on many servers at the same moment and each of them registers.
+        const first = !known && !(options.ignore ?? []).includes(name) && (options.store?.shared ? await options.store.shared.claim(`new-app:${name}`, 14 * 86_400_000) : !announced.has(name));
+        announced.add(name);
+        if (first) {
           await watch.announce({
             project: name,
             severity: "note",
@@ -948,7 +983,10 @@ export function createMonitor(options: MonitorOptions = {}) {
         const name = clean(b.app);
         if (!name) return new Response(null, { status: 400 });
         await load();
-        if (b.bad !== undefined && state.topics[name] === Number(b.bad)) delete state.topics[name];
+        if (b.bad !== undefined && (state.topics[name] === Number(b.bad) || Number(await options.store?.shared?.get(topicKey(name))) === Number(b.bad))) {
+          delete state.topics[name];
+          await options.store?.shared?.set(topicKey(name), undefined);
+        }
         const thread = await topicFor(name);
         await save();
         return new Response(JSON.stringify({ thread: thread ?? null }), { status: 200, headers: { "content-type": "application/json" } });

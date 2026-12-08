@@ -420,3 +420,42 @@ test("5. weekly: on Monday, per app, the top five problems, how many people, how
   assert.equal(w.messages().slice(all).filter((m) => /WEEKLY SUMMARY/.test(m.text)).length, 0);
   back();
 });
+
+// ---- several servers at once (what happened on the first deploy: five topics and five "new app" messages) -------------------------------------
+
+test("3. topics: five servers asking for the same app's topic at the same moment make one topic and announce the app once", async () => {
+  const back = quiet();
+  const created = [];
+  const sent = [];
+  const kv = new Map();
+  const claims = new Map();
+  let doc;
+  const store = {
+    load: async () => { await settle(5); return doc ? structuredClone(doc) : undefined; },
+    save: async (s) => { await settle(5); doc = structuredClone(s); },
+    shared: {
+      claim: async (key, ttl) => { const t = Date.now(); if ((claims.get(key) ?? 0) > t) return false; claims.set(key, t + ttl); return true; },
+      get: async (key) => kv.get(key),
+      set: async (key, value) => { value === undefined ? kv.delete(key) : kv.set(key, value); },
+    },
+  };
+  const fetch = async (u, init) => {
+    const body = JSON.parse(init.body);
+    if (String(u).endsWith("createForumTopic")) { await settle(30); created.push(body.name); return new Response(JSON.stringify({ ok: true, result: { message_thread_id: 100 + created.length } })); }
+    sent.push(body);
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }));
+  };
+  // five separate servers, each with its own memory, sharing only the store
+  const servers = Array.from({ length: 5 }, () => createMonitor({ token: "t", chatId: "-100", key: "k", fetch, store, timeZone: "Africa/Accra", digestHour: 99 }));
+  const post = (m, path, body) => m.handle(new Request(`https://monitor.test/api/watchtower/${path}`, { method: "POST", headers: { "x-watchtower-key": "k", "content-type": "application/json" }, body: JSON.stringify(body) }));
+  const answers = await Promise.all(servers.flatMap((m) => [
+    post(m, "register", { app: "Passa", url: "https://passa.test/api/health" }),
+    post(m, "topic", { app: "Passa" }).then((r) => r.json()),
+  ]));
+  const threads = answers.filter((a) => a && typeof a === "object" && "thread" in a).map((a) => a.thread);
+  assert.deepEqual(created, ["Passa"], "one topic was made");
+  assert.equal(new Set(threads.filter(Boolean)).size, 1, "everyone was given the same one");
+  assert.equal(sent.filter((m) => /NEW APP/.test(m.text)).length, 1, "the new app was announced once");
+  assert.ok(sent.filter((m) => /NEW APP/.test(m.text)).every((m) => m.message_thread_id === 101));
+  back();
+});

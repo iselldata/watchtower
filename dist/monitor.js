@@ -42,6 +42,7 @@ function createMonitor(options = {}) {
     topicFor: (name) => topicFor(name),
     topicGone: (name, id) => {
       if (state.topics?.[name] === id) delete state.topics[name];
+      void options.store?.shared?.set(`topic:${name}`, void 0);
     }
   });
   const empty = () => ({ apps: {}, jobs: {}, providers: {}, registered: {}, queue: [], days: {}, followups: {}, seenp: {}, mutes: {}, drafts: {}, alerts: {}, topics: {} });
@@ -225,16 +226,41 @@ function createMonitor(options = {}) {
       return void 0;
     }
   };
-  async function topicFor(name) {
-    if (!name || name === "Watchtower" || !token() || !chat()) return void 0;
+  const announced = /* @__PURE__ */ new Set();
+  const making = /* @__PURE__ */ new Map();
+  const topicKey = (name) => `topic:${name}`;
+  function topicFor(name) {
+    if (!name || name === "Watchtower" || !token() || !chat()) return Promise.resolve(void 0);
     const have = state.topics?.[name];
-    if (have) return have;
-    if (state.topicsOff && now() < state.topicsOff) return void 0;
+    if (have) return Promise.resolve(have);
+    if (state.topicsOff && now() < state.topicsOff) return Promise.resolve(void 0);
+    let work = making.get(name);
+    if (!work) {
+      work = makeTopic(name).finally(() => making.delete(name));
+      making.set(name, work);
+    }
+    return work;
+  }
+  async function makeTopic(name) {
+    const shared = options.store?.shared;
+    if (shared) {
+      const stored = Number(await shared.get(topicKey(name)));
+      if (Number.isInteger(stored) && stored > 1) return (state.topics ??= {})[name] = stored;
+      if (!await shared.claim(`${topicKey(name)}:making`, 3e4)) {
+        for (let i = 0; i < 20; i++) {
+          await new Promise((done) => setTimeout(done, 300));
+          const got = Number(await shared.get(topicKey(name)));
+          if (Number.isInteger(got) && got > 1) return (state.topics ??= {})[name] = got;
+        }
+        return void 0;
+      }
+    }
     const made = await tg("createForumTopic", { chat_id: chat(), name: name.slice(0, 128) });
     const id = Number(made?.result?.message_thread_id);
     if (made?.ok && Number.isInteger(id)) {
       (state.topics ??= {})[name] = id;
       state.topicsOff = void 0;
+      await shared?.set(topicKey(name), String(id));
       return id;
     }
     state.topicsOff = now() + 36e5;
@@ -750,7 +776,9 @@ ${url ? "Everyone on the list has already been told." : `${esc(d.app)} has not r
         const known = state.registered[name]?.url === address || (options.apps ?? []).some((a) => a.name === name);
         if (!known && Object.keys(state.registered).length >= 200) return new Response(null, { status: 429 });
         state.registered[name] = { url: address, at: now(), .../^https:\/\/([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(notify) ? { notify } : {} };
-        if (!known && !(options.ignore ?? []).includes(name)) {
+        const first = !known && !(options.ignore ?? []).includes(name) && (options.store?.shared ? await options.store.shared.claim(`new-app:${name}`, 14 * 864e5) : !announced.has(name));
+        announced.add(name);
+        if (first) {
           await watch.announce({
             project: name,
             severity: "note",
@@ -791,7 +819,10 @@ ${url ? "Everyone on the list has already been told." : `${esc(d.app)} has not r
         const name = clean(b.app);
         if (!name) return new Response(null, { status: 400 });
         await load();
-        if (b.bad !== void 0 && state.topics[name] === Number(b.bad)) delete state.topics[name];
+        if (b.bad !== void 0 && (state.topics[name] === Number(b.bad) || Number(await options.store?.shared?.get(topicKey(name))) === Number(b.bad))) {
+          delete state.topics[name];
+          await options.store?.shared?.set(topicKey(name), void 0);
+        }
         const thread = await topicFor(name);
         await save();
         return new Response(JSON.stringify({ thread: thread ?? null }), { status: 200, headers: { "content-type": "application/json" } });

@@ -16,6 +16,11 @@ interface MonitorStore {
         add(item: unknown): void | Promise<void>;
         take(): unknown[] | Promise<unknown[]>;
     };
+    shared?: {
+        claim(key: string, ttlMs: number): boolean | Promise<boolean>;
+        get(key: string): string | undefined | Promise<string | undefined>;
+        set(key: string, value: string | undefined): void | Promise<void>;
+    };
 }
 interface MonitorOptions extends WatchtowerOptions {
     apps?: MonitorApp[];

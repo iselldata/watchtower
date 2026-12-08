@@ -1,6 +1,6 @@
 {
   "name": "@demonbloodx2/watchtower",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Tells you when your app breaks. Writes every error, crash and refused request to the logs and sends it to a Telegram chat, with repeats counted instead of repeated. Also sees when an app is down, a scheduled job stops, a provider is about to hurt customers, or a page is slow. No dependencies. Works in Next and in any Node app.",
   "license": "MIT",
   "type": "module",

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.1
+
+Fixes duplicate topics and repeated "NEW APP" messages.
+
+When an app started on many servers at once (the first minutes after a deploy), each server asked the monitor for the app's topic at the same moment,
+so one topic was made per server, and the "new app watched" message was sent once per server. Now only one server may make a topic or announce an app:
+`MonitorStore.shared` (`claim`, `get`, `set`) is the atomic claim they share, and the others wait for the first one's topic. The monitor project's
+MongoDB store has it. **A store without `shared` can still race when several servers run**; give it one wherever more than one server can run.
+Topics that were already duplicated have to be deleted by hand in Telegram (delete all but any one: a deleted topic is noticed on the next alert,
+which goes to the main chat and then to a fresh topic made once).
+
 ## 0.6.0
 
 Following up with customers.
