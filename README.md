@@ -337,6 +337,82 @@ Once a day the monitor sends **"Watchtower is alive"**: the alerts sent, the rep
 delivered late and what could not be delivered at all, which apps are up, which jobs are on time and which providers need attention. No
 line that day means something is wrong with Watchtower itself. Apps without the monitor can call `sendDigest()` from a daily job.
 
+## Fewer, better alerts
+
+Phase 3 is about what reaches your phone, and when. It needs the monitor (the same one that watches your apps), because something has to
+remember what happened while you slept.
+
+### 1. Severity: urgent, problem, note
+
+Every alert says how much it matters, on the line under the project and status:
+
+| | means | sent |
+|---|---|---|
+| 🚨 **URGENT** | people cannot sign in, pay or get their messages, or the site is down | at once, day and night |
+| ⚠️ **PROBLEM** | something broke for some people | at once by day, kept for the morning at night |
+| 📝 **NOTE** | a customer's mistake, a slow page, something that passed by itself | kept for the morning at night |
+
+Set it yourself, or leave it and Watchtower guesses:
+
+```ts
+reportError("POST /api/orders", error, { severity: "urgent" });          // for one alert
+reportSlow("GET /api/feed", ms, { severity: "problem" });                // slow is a note unless you say so
+createWatchtower({ severity: ({ where }) => (where.includes("/payroll") ? "urgent" : undefined) }); // one rule for the app
+{ match: /Shop closed/, means: "The shop is shut.", severity: "urgent" } // on an explanation (option `explain`)
+```
+
+The order is: the alert's own `severity`, then the explanation's, then your `severity` function, then the guess. The guess: a refused request,
+a slow page and a blip that passed by itself are notes; a failure in a route or page about sign in, payment, checkout, verification codes,
+SMS, WhatsApp, e-mail or messages is urgent; any other real failure is a problem. The monitor's own alerts are set too: an app **down** and a
+provider **problem** are urgent; a missed job, a provider **warning** and an app with **no health route** are problems; "back up", "running
+again", "new app watched" and "provider ok again" are notes.
+
+### 2. Quiet hours
+
+Between 22:00 and 07:00 (Accra time) only urgent alerts go out at once. Everything else is written down with the monitor and waits for the
+morning digest. Change the hours with `quietHours: { from: 23, to: 6 }` (in `timeZone`, default `Africa/Accra`), or turn it off with
+`quietHours: false`. **This needs `WATCHTOWER_MONITOR_URL` and `WATCHTOWER_MONITOR_KEY`**: where there is no monitor there is nowhere safe to keep
+what waits (a Vercel server forgets everything between requests), so such an app sends everything at once, as before. Nothing is ever dropped.
+
+### 3. One topic per app
+
+Make the Telegram chat a **group with topics** (group settings, Topics on), make the bot an admin with the right to **manage topics**, and point
+`TELEGRAM_CHAT_ID` at the group. The first time an app speaks, the monitor makes a topic named after it (**Passa**, **Sellyard**) and remembers
+it; from then on that app's alerts, and everything the monitor says about it (down, back, jobs, providers, digests) go there and nowhere else.
+The app's name is already the first word of every alert (set `app: "Passa"` if you do not want the web address there). The monitor's own
+messages ("Watchtower is alive", the weekly overview) stay in the main chat.
+
+- To pin an app to a topic by hand: `topicId` or `TELEGRAM_TOPIC_ID`.
+- A group without topics, a bot that may not make them, or a topic that somebody deleted: the alert goes to the main chat instead, and the
+  monitor tries again an hour later. An alert is never lost for that.
+
+### 4. The morning digest, 08:00
+
+Once a day, after 08:00 (`WATCHTOWER_DIGEST_HOUR`), each app that had something gets a message in **its own topic**: what broke yesterday and
+overnight (worst first, how many times, how many people, how many of those waited for the night), how many people were hit, and the
+**follow-ups still open**, each with the person's details and tappable phone and WhatsApp links. Apps that had a quiet day get no message, only a name in
+"Quiet yesterday". The line **"Watchtower is alive"** follows in the main chat.
+
+#### Follow-ups: who still needs a call
+
+Every alert that names people (and is not a note) carries a button, **✅ Followed up**. Tap it once you have reached them and they drop off the
+list. Somebody who is hit again afterwards is open again. From inside an app (an admin screen with a "Called" button) do the same with
+`followedUp(who)`, with the same `Account` or `Phone` as the alert. One-time set-up for the button, after the monitor is deployed:
+
+```bash
+curl -X POST -H "x-watchtower-key: $WATCHTOWER_MONITOR_KEY" https://<the monitor>/api/watchtower/setup-telegram
+```
+
+That tells Telegram to send button taps to the monitor (checked with the secret). Without it everything else works and the buttons say nothing.
+
+### 5. The weekly summary, Monday
+
+On Monday morning, after the digest, each app gets its week in its topic: the **top five problems** (worst first), **people affected**,
+**how many were followed up** and **how many are still open**; and the main chat gets one line per app. It covers the seven days before that Monday.
+
+What the monitor keeps for this is counts and the short who-details already shown in alerts, in its own database, for two weeks (people for a
+month). The apps send each event with `x-watchtower-key`; at most 120 a minute per server.
+
 ## Refused requests
 
 Pass a zod error's issues straight in:
@@ -397,10 +473,11 @@ Every alert has the same shape, so you always know where to look. The first line
 then three blocks in this order: **Who** (the person and how to reach them), **Where** (the app, the page, the feature or route, and the
 file and function in our code) and **How** (what they were doing, what they saw, the real cause in the server's or provider's own words,
 and how many people or times).
+The line under the first says how much it matters (🚨 urgent, ⚠️ problem or 📝 note, see Fewer, better alerts).
 
 ```
 shop.example.com · 🔴 STUCK, reach out now
-ERROR on the server
+🚨 URGENT · ERROR on the server
 What it means: A mistake in our own code: a screen asked for something that was not there. It is not their fault.
 What to do: Tell them we are on it, and send this whole message to whoever builds the app.
 Who:

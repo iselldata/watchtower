@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.5.0
+
+Fewer, better alerts.
+
+### For apps
+
+Update the package. Nothing existing breaks; an alert's label line now starts with its severity ("⚠️ PROBLEM · ERROR on the server").
+
+- **Nothing to do** to get severity: it is guessed (sign in, payments and messages are urgent). To set it: `reportError(where, error, { severity })`,
+  `reportSlow(route, ms, { severity })`, an `Explanation.severity`, or the `severity` option (a function).
+- **Quiet hours** (22:00 to 07:00, Accra) hold everything but urgent alerts for the morning. They only work with `WATCHTOWER_MONITOR_URL` and
+  `WATCHTOWER_MONITOR_KEY` (the same shared variables as before). Without them nothing is held. `quietHours: { from, to }` or `false`.
+- **Topics:** make the Telegram group a group with topics, make the bot an admin that may manage topics, and use the group's id as
+  `TELEGRAM_CHAT_ID`. Each app gets its own topic; set `app: "Passa"` for a friendlier first word. `topicId` / `TELEGRAM_TOPIC_ID` pin one by hand.
+- **Follow-ups:** an alert that names people has a "Followed up" button. In an admin screen, `followedUp({ Account, Phone })` does the same.
+- Nothing to do for the digest and the weekly summary: the monitor sends them.
+- New exports: `Severity`, `WatchEvent`, `followedUp`, `SEVERITY_LABEL`. New options: `severity`, `quietHours`, `topicId`.
+
+### For the monitor
+
+Deploy it again after updating, then, once: `POST <monitor>/api/watchtower/setup-telegram` with `x-watchtower-key` (so the buttons work).
+Its MongoDB store should have an inbox so two apps reporting at the same moment never overwrite each other (the monitor project has one).
+`MonitorStore.inbox` is optional; without it each report is applied to the whole state and saved at once.
+
+### Also in this version
+
+- **Severity** (`urgent`, `problem`, `note`) on every alert, the monitor's own included.
+- **Quiet hours**, with what waited counted in the digest ("2 at night") and in the daily line ("Kept for the morning digest").
+- **One topic per app**, made on first use; a deleted topic or a group without topics falls back to the main chat.
+- **Morning digest** per app at 08:00, in its topic: what broke, how many people, what waited, follow-ups still open. Quiet apps are only named.
+- **Weekly summary** on Monday: top five problems per app, people affected, followed up, still open.
+- **Follow-up tracking:** button under alerts, `followedUp()`, `POST /followup`, `POST /telegram`, `POST /setup-telegram`, `POST /event`, `POST /topic` on the monitor.
+- The very first digest of a new monitor skips the Monday summary: there is no week to summarise yet.
+
 ## 0.4.0
 
 ### For apps

@@ -17,6 +17,8 @@ function world(extra = {}) {
   console.warn = (...a) => logs.push(a.join(" "));
   const fetch = async (url, init) => {
     if (String(url).startsWith("https://api.telegram.org/")) {
+      // A chat without topics: making one is refused, so everything goes to the one chat, as before Phase 3.
+      if (!String(url).endsWith("/sendMessage")) return new Response(JSON.stringify({ ok: false }), { status: 400 });
       if (extra.telegram) {
         const answer = await extra.telegram(JSON.parse(init.body));
         if (answer) return answer;
@@ -226,7 +228,7 @@ test("5. delivery: when Telegram cannot be reached the alert is kept, logged and
   assert.ok(w.logs.some((l) => l.startsWith("[undelivered]") && /Charge failed/.test(l) && /"willRetry":true/.test(l)), "written to the logs with its text");
   await settle(120);
   assert.equal(w.sent.length, 1);
-  assert.match(w.sent[0], /^<b>shop\.example\.com<\/b> · .*\nDelayed: first tried at \d\d:\d\d\nERROR on the server/);
+  assert.match(w.sent[0], /^<b>shop\.example\.com<\/b> · .*\nDelayed: first tried at \d\d:\d\d\n.* · ERROR on the server/);
   assert.match(w.sent[0], /Name: Ama Mensah/);
   w.restore();
 });
@@ -393,7 +395,7 @@ test("Vercel mode: an alert Telegram would not take is kept in the store and sen
   t += 5 * 60_000;
   await cronCall(fresh());
   assert.equal(w.sent.length, 1);
-  assert.match(w.sent[0], /^<b>shop\.example\.com<\/b> · .*\nDelayed: first tried at \d\d:\d\d\nAPP DOWN/);
+  assert.match(w.sent[0], /^<b>shop\.example\.com<\/b> · .*\nDelayed: first tried at \d\d:\d\d\n.* · APP DOWN/);
   assert.equal(JSON.parse(store.box.saved).queue.length, 0);
   w.restore();
 });

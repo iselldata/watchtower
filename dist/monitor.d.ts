@@ -1,4 +1,4 @@
-import { WatchtowerOptions, ProviderState, WatchExtra, Issue, WatchWho, WatchPlace } from './index.js';
+import { WatchtowerOptions, ProviderState, Severity, WatchWho, WatchExtra, Issue, WatchPlace } from './index.js';
 
 interface MonitorApp {
     name: string;
@@ -12,6 +12,10 @@ interface MonitorJob {
 interface MonitorStore {
     load(): unknown | Promise<unknown>;
     save(state: unknown): void | Promise<void>;
+    inbox?: {
+        add(item: unknown): void | Promise<void>;
+        take(): unknown[] | Promise<unknown[]>;
+    };
 }
 interface MonitorOptions extends WatchtowerOptions {
     apps?: MonitorApp[];
@@ -40,11 +44,25 @@ type JobState = {
     app?: string;
     late?: number;
 };
+type Bucket = {
+    t: string;
+    s: Severity;
+    n: number;
+    h: number;
+    ids: string[];
+};
+type Person = {
+    who: WatchWho;
+    at: number;
+    title: string;
+    done?: number;
+};
 type State = {
     apps: Record<string, AppState>;
     jobs: Record<string, JobState>;
     providers: Record<string, ProviderState>;
     digestDay?: string;
+    weekDay?: string;
     registered: Record<string, {
         url: string;
         at: number;
@@ -53,7 +71,19 @@ type State = {
         html: string;
         first: number;
         failures: number;
+        thread?: number;
+        project?: string;
+        markup?: unknown;
     }[];
+    days: Record<string, Record<string, Record<string, Bucket>>>;
+    people: Record<string, Record<string, Person>>;
+    alerts: Record<string, {
+        app: string;
+        ids: string[];
+        at: number;
+    }>;
+    topics: Record<string, number>;
+    topicsOff?: number;
 };
 declare function createMonitor(options?: MonitorOptions): {
     tick: () => Promise<void>;
@@ -85,6 +115,7 @@ declare function createMonitor(options?: MonitorOptions): {
             page?: string;
             limitMs?: number;
             where?: WatchPlace;
+            severity?: Severity;
         }) => void;
         timed: <T>(route: string, fn: () => T | Promise<T>, extra?: Parameters<(route: string, ms: number, extra?: {
             who?: WatchWho;
@@ -92,6 +123,7 @@ declare function createMonitor(options?: MonitorOptions): {
             page?: string;
             limitMs?: number;
             where?: WatchPlace;
+            severity?: Severity;
         }) => void>[2]) => Promise<T>;
         timedHandler: <A extends unknown[], R>(route: string, handler: (...args: A) => R | Promise<R>, extra?: Parameters<(route: string, ms: number, extra?: {
             who?: WatchWho;
@@ -99,6 +131,7 @@ declare function createMonitor(options?: MonitorOptions): {
             page?: string;
             limitMs?: number;
             where?: WatchPlace;
+            severity?: Severity;
         }) => void>[2]) => (...args: A) => Promise<R>;
         healthCheck: (checks?: Record<string, () => unknown>, o?: {
             timeoutMs?: number;
@@ -129,6 +162,7 @@ declare function createMonitor(options?: MonitorOptions): {
         sendDigest: (rows?: string[]) => Promise<void>;
         announce: (o: {
             project?: string;
+            severity?: Severity;
             status: string;
             label: string;
             means: string;
@@ -143,12 +177,19 @@ declare function createMonitor(options?: MonitorOptions): {
             };
             how: [string, string][];
         }) => Promise<void>;
+        say: (html: string, o?: {
+            project?: string;
+        }) => Promise<void>;
+        followedUp: (who: WatchWho | WatchWho[]) => Promise<boolean>;
         flush: () => Promise<void>;
         providerStates: Map<string, ProviderState>;
         queue: {
             html: string;
             first: number;
             failures: number;
+            thread?: number;
+            project?: string;
+            markup?: unknown;
         }[];
         register: (o?: {
             url?: string;
@@ -188,6 +229,7 @@ declare function vercelMonitor(options: MonitorOptions): {
                 page?: string;
                 limitMs?: number;
                 where?: WatchPlace;
+                severity?: Severity;
             }) => void;
             timed: <T>(route: string, fn: () => T | Promise<T>, extra?: Parameters<(route: string, ms: number, extra?: {
                 who?: WatchWho;
@@ -195,6 +237,7 @@ declare function vercelMonitor(options: MonitorOptions): {
                 page?: string;
                 limitMs?: number;
                 where?: WatchPlace;
+                severity?: Severity;
             }) => void>[2]) => Promise<T>;
             timedHandler: <A extends unknown[], R>(route: string, handler: (...args: A) => R | Promise<R>, extra?: Parameters<(route: string, ms: number, extra?: {
                 who?: WatchWho;
@@ -202,6 +245,7 @@ declare function vercelMonitor(options: MonitorOptions): {
                 page?: string;
                 limitMs?: number;
                 where?: WatchPlace;
+                severity?: Severity;
             }) => void>[2]) => (...args: A) => Promise<R>;
             healthCheck: (checks?: Record<string, () => unknown>, o?: {
                 timeoutMs?: number;
@@ -232,6 +276,7 @@ declare function vercelMonitor(options: MonitorOptions): {
             sendDigest: (rows?: string[]) => Promise<void>;
             announce: (o: {
                 project?: string;
+                severity?: Severity;
                 status: string;
                 label: string;
                 means: string;
@@ -246,12 +291,19 @@ declare function vercelMonitor(options: MonitorOptions): {
                 };
                 how: [string, string][];
             }) => Promise<void>;
+            say: (html: string, o?: {
+                project?: string;
+            }) => Promise<void>;
+            followedUp: (who: WatchWho | WatchWho[]) => Promise<boolean>;
             flush: () => Promise<void>;
             providerStates: Map<string, ProviderState>;
             queue: {
                 html: string;
                 first: number;
                 failures: number;
+                thread?: number;
+                project?: string;
+                markup?: unknown;
             }[];
             register: (o?: {
                 url?: string;

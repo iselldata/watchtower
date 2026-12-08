@@ -1,9 +1,14 @@
 import {
   KNOWN,
   LEVEL,
+  SEVERITY_LABEL,
   checkIn,
   clock,
   createWatchtower,
+  cut,
+  esc,
+  fit,
+  followedUp,
   formatDuration,
   handleBrowserErrorReport,
   handleErrorReportTest,
@@ -23,14 +28,20 @@ import {
   setWho,
   timed,
   timedHandler,
-  watchConsole
-} from "./chunk-UJX3IE3N.js";
+  watchConsole,
+  whoLines
+} from "./chunk-OQM6RAEJ.js";
 export {
   KNOWN,
   LEVEL,
+  SEVERITY_LABEL,
   checkIn,
   clock,
   createWatchtower,
+  cut,
+  esc,
+  fit,
+  followedUp,
   formatDuration,
   handleBrowserErrorReport,
   handleErrorReportTest,
@@ -50,5 +61,6 @@ export {
   setWho,
   timed,
   timedHandler,
-  watchConsole
+  watchConsole,
+  whoLines
 };

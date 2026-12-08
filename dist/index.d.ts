@@ -14,13 +14,55 @@ interface WatchtowerOptions {
     monitorUrl?: string;
     monitorKey?: string;
     healthUrl?: string;
+    severity?: (info: {
+        kind: Kind;
+        where: string;
+        message: string;
+        status: WatchStatus;
+    }) => Severity | undefined;
+    quietHours?: {
+        from: number;
+        to: number;
+    } | false;
+    topicId?: number;
+    topicFor?: (project: string) => number | undefined | Promise<number | undefined>;
+    topicGone?: (project: string, id: number) => void;
+    recorder?: (event: WatchEvent) => void | Promise<void>;
+    now?: () => number;
     fetch?: typeof fetch;
 }
+type Severity = "urgent" | "problem" | "note";
+type WatchEvent = {
+    type: "event";
+    app: string;
+    key: string;
+    title: string;
+    severity: Severity;
+    kind: string;
+    held: boolean;
+    at: number;
+    people: {
+        id: string;
+        who: WatchWho;
+    }[];
+} | {
+    type: "alert";
+    app: string;
+    id: string;
+    ids: string[];
+    at: number;
+} | {
+    type: "done";
+    app: string;
+    ids: string[];
+    at: number;
+};
 type WatchWho = Record<string, string | undefined>;
 type Who = WatchWho;
 type WatchExtra = Record<string, unknown> & {
     who?: WatchWho;
     affected?: WatchWho[];
+    severity?: Severity;
     where?: WatchPlace | string;
 };
 interface WatchPlace {
@@ -35,6 +77,7 @@ interface Explanation {
     match: RegExp;
     means: string;
     status?: WatchStatus;
+    severity?: Severity;
     todo?: string;
 }
 declare const KNOWN: Explanation[];
@@ -42,10 +85,15 @@ interface Issue {
     path: (string | number)[];
     message: string;
 }
+declare const cut: (text: unknown, max: number) => string;
+declare const esc: (text: string) => string;
+declare const whoLines: (who: WatchWho) => string[];
 declare const LEVEL: Record<WatchStatus, string>;
 declare function parseDuration(value: unknown, fallback: number): number;
 declare function formatDuration(ms: number): string;
 declare function clock(ms: number, timeZone?: string, now?: number): string;
+declare const SEVERITY_LABEL: Record<Severity, string>;
+declare function fit(rows: string[], stack?: unknown): string;
 declare function createWatchtower(options?: WatchtowerOptions): {
     reportError: (where: string, error: unknown, extra?: WatchExtra) => void;
     reportRejected: (where: string, issues: Issue[]) => void;
@@ -68,6 +116,7 @@ declare function createWatchtower(options?: WatchtowerOptions): {
         page?: string;
         limitMs?: number;
         where?: WatchPlace;
+        severity?: Severity;
     }) => void;
     timed: <T>(route: string, fn: () => T | Promise<T>, extra?: Parameters<(route: string, ms: number, extra?: {
         who?: WatchWho;
@@ -75,6 +124,7 @@ declare function createWatchtower(options?: WatchtowerOptions): {
         page?: string;
         limitMs?: number;
         where?: WatchPlace;
+        severity?: Severity;
     }) => void>[2]) => Promise<T>;
     timedHandler: <A extends unknown[], R>(route: string, handler: (...args: A) => R | Promise<R>, extra?: Parameters<(route: string, ms: number, extra?: {
         who?: WatchWho;
@@ -82,6 +132,7 @@ declare function createWatchtower(options?: WatchtowerOptions): {
         page?: string;
         limitMs?: number;
         where?: WatchPlace;
+        severity?: Severity;
     }) => void>[2]) => (...args: A) => Promise<R>;
     healthCheck: (checks?: Record<string, () => unknown>, o?: {
         timeoutMs?: number;
@@ -112,6 +163,7 @@ declare function createWatchtower(options?: WatchtowerOptions): {
     sendDigest: (rows?: string[]) => Promise<void>;
     announce: (o: {
         project?: string;
+        severity?: Severity;
         status: string;
         label: string;
         means: string;
@@ -126,12 +178,19 @@ declare function createWatchtower(options?: WatchtowerOptions): {
         };
         how: [string, string][];
     }) => Promise<void>;
+    say: (html: string, o?: {
+        project?: string;
+    }) => Promise<void>;
+    followedUp: (who: WatchWho | WatchWho[]) => Promise<boolean>;
     flush: () => Promise<void>;
     providerStates: Map<string, ProviderState>;
     queue: {
         html: string;
         first: number;
         failures: number;
+        thread?: number;
+        project?: string;
+        markup?: unknown;
     }[];
     register: (o?: {
         url?: string;
@@ -158,6 +217,7 @@ declare const reportSlow: (route: string, ms: number, extra?: {
     page?: string;
     limitMs?: number;
     where?: WatchPlace;
+    severity?: Severity;
 }) => void;
 declare const timed: <T>(route: string, fn: () => T | Promise<T>, extra?: Parameters<(route: string, ms: number, extra?: {
     who?: WatchWho;
@@ -165,6 +225,7 @@ declare const timed: <T>(route: string, fn: () => T | Promise<T>, extra?: Parame
     page?: string;
     limitMs?: number;
     where?: WatchPlace;
+    severity?: Severity;
 }) => void>[2]) => Promise<T>;
 declare const timedHandler: <A extends unknown[], R>(route: string, handler: (...args: A) => R | Promise<R>, extra?: Parameters<(route: string, ms: number, extra?: {
     who?: WatchWho;
@@ -172,6 +233,7 @@ declare const timedHandler: <A extends unknown[], R>(route: string, handler: (..
     page?: string;
     limitMs?: number;
     where?: WatchPlace;
+    severity?: Severity;
 }) => void>[2]) => (...args: A) => Promise<R>;
 declare const healthCheck: (checks?: Record<string, () => unknown>, o?: {
     timeoutMs?: number;
@@ -203,5 +265,6 @@ declare const sendDigest: (rows?: string[]) => Promise<void>;
 declare const register: (o?: {
     url?: string;
 }) => Promise<boolean>;
+declare const followedUp: (who: WatchWho | WatchWho[]) => Promise<boolean>;
 
-export { type Explanation, type Issue, KNOWN, type Kind, LEVEL, type ProviderState, type WatchExtra, type WatchPlace, type WatchStatus, type WatchWho, type WatchtowerOptions, type Who, checkIn, clock, createWatchtower, formatDuration, handleBrowserErrorReport, handleErrorReportTest, healthCheck, onRequestError, parseDuration, providerBalance, providerKeyExpiry, providerSender, register, reportBrowserError, reportError, reportProvider, reportRejected, reportSlow, sendDigest, setWho, timed, timedHandler, watchConsole };
+export { type Explanation, type Issue, KNOWN, type Kind, LEVEL, type ProviderState, SEVERITY_LABEL, type Severity, type WatchEvent, type WatchExtra, type WatchPlace, type WatchStatus, type WatchWho, type WatchtowerOptions, type Who, checkIn, clock, createWatchtower, cut, esc, fit, followedUp, formatDuration, handleBrowserErrorReport, handleErrorReportTest, healthCheck, onRequestError, parseDuration, providerBalance, providerKeyExpiry, providerSender, register, reportBrowserError, reportError, reportProvider, reportRejected, reportSlow, sendDigest, setWho, timed, timedHandler, watchConsole, whoLines };

@@ -146,6 +146,22 @@ function clock(ms, timeZone = "UTC", now = Date.now()) {
     return new Date(ms).toISOString().slice(11, 16);
   }
 }
+var SEVERITY_LABEL = { urgent: "\u{1F6A8} URGENT", problem: "\u26A0\uFE0F PROBLEM", note: "\u{1F4DD} NOTE" };
+var CRITICAL_PLACE = /sign.?in|sign.?up|log.?in|auth|session|otp|password|verify|checkout|payment|\bpay\b|charge|paystack|stripe|flutterwave|momo|webhook|sms|whatsapp|\bmail|message|inbox|notif|reminder/i;
+var CRITICAL_TEXT = /paystack|stripe|flutterwave|payment|\botp\b|sign.?in|log.?in|sms|whatsapp/i;
+function guessSeverity(kind, status, where, page, message) {
+  if (kind === "slow" || kind === "rejected" || status === "blip" || status === "info") return "note";
+  return CRITICAL_PLACE.test(`${where} ${page}`) || CRITICAL_TEXT.test(message) ? "urgent" : "problem";
+}
+var SEVERITIES = ["urgent", "problem", "note"];
+var asSeverity = (v) => SEVERITIES.includes(v) ? v : void 0;
+function hourIn(ms, timeZone) {
+  try {
+    return Number(new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", hour12: false }).format(ms)) % 24;
+  } catch {
+    return new Date(ms).getUTCHours();
+  }
+}
 var seconds = (ms) => `${(ms / 1e3).toFixed(ms >= 1e4 ? 0 : 1)} s`;
 var row = (label, value) => `${label}: ${esc(value)}`;
 function peopleRows(o) {
@@ -293,33 +309,104 @@ function createWatchtower(options = {}) {
       return void 0;
     }
   }
-  const stats = { sent: 0, counted: 0, late: 0, failed: 0, slow: 0, providers: 0, since: Date.now() };
+  const stats = { sent: 0, counted: 0, late: 0, failed: 0, slow: 0, providers: 0, held: 0, since: Date.now() };
   const tz = () => options.timeZone ?? "UTC";
+  const clockNow = () => options.now?.() ?? Date.now();
   const retryMs = options.retryMs ?? [3e4, 6e4, 12e4, 3e5, 6e5];
   const queue = [];
   let timer;
-  async function deliver(html) {
+  const monitorBase = () => (options.monitorUrl ?? env("WATCHTOWER_MONITOR_URL"))?.replace(/\/$/, "");
+  const monitorKey = () => options.monitorKey ?? env("WATCHTOWER_MONITOR_KEY") ?? "";
+  function quietNow() {
+    const q = options.quietHours;
+    if (q === false) return false;
+    const { from, to } = q ?? { from: 22, to: 7 };
+    const h = hourIn(clockNow(), options.timeZone ?? "Africa/Accra");
+    return from <= to ? h >= from && h < to : h >= from || h < to;
+  }
+  const canKeep = () => !!options.recorder || !!(monitorBase() && monitorKey());
+  let recMinute = 0;
+  let recCount = 0;
+  function record(event) {
+    try {
+      if (options.recorder) {
+        keepAlive(Promise.resolve(options.recorder(event)).catch(() => void 0));
+        return;
+      }
+      const base = monitorBase();
+      if (!base || !monitorKey()) return;
+      const t = Date.now();
+      if (t - recMinute > 6e4) {
+        recMinute = t;
+        recCount = 0;
+      }
+      if (++recCount > 120) return;
+      keepAlive(send(`${base}/event`, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": monitorKey() }, body: JSON.stringify(event), signal: AbortSignal.timeout(4e3) }).catch(() => void 0));
+    } catch {
+    }
+  }
+  const topics = /* @__PURE__ */ new Map();
+  async function topicOf(project) {
+    try {
+      if (options.topicFor) return await options.topicFor(project);
+      const fixed = options.topicId ?? Number(env("TELEGRAM_TOPIC_ID"));
+      if (project === app() && Number.isInteger(fixed) && fixed > 1) return fixed;
+      const base = monitorBase();
+      if (!base || !monitorKey()) return void 0;
+      const hit = topics.get(project);
+      if (hit && hit.until > Date.now()) return hit.id;
+      let id;
+      let wait = 6e4;
+      try {
+        const res = await send(`${base}/topic`, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": monitorKey() }, body: JSON.stringify({ app: project }), signal: AbortSignal.timeout(2500) });
+        if (res && res.ok !== false) {
+          const n = Number((await res.json())?.thread);
+          id = Number.isInteger(n) && n > 1 ? n : void 0;
+          wait = id ? 6 * 36e5 : 10 * 6e4;
+        }
+      } catch {
+      }
+      topics.set(project, { id, until: Date.now() + wait });
+      return id;
+    } catch {
+      return void 0;
+    }
+  }
+  function topicBad(project, id) {
+    try {
+      if (!project) return;
+      topics.set(project, { until: Date.now() + 10 * 6e4 });
+      if (options.topicGone) return options.topicGone(project, id);
+      const base = monitorBase();
+      if (base && monitorKey()) keepAlive(send(`${base}/topic`, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": monitorKey() }, body: JSON.stringify({ app: project, bad: id }), signal: AbortSignal.timeout(2500) }).catch(() => void 0));
+    } catch {
+    }
+  }
+  async function deliver(html, o = {}) {
     const t = token();
     const c = chat();
-    const attempt = async (text, parse) => {
+    const attempt = async (text, parse, thread) => {
       try {
         const res = await send(`https://api.telegram.org/bot${t}/sendMessage`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chat_id: c, text, ...parse ? { parse_mode: "HTML" } : {}, disable_web_page_preview: true }),
+          body: JSON.stringify({ chat_id: c, text, ...parse ? { parse_mode: "HTML" } : {}, ...thread ? { message_thread_id: thread } : {}, ...o.markup ? { reply_markup: o.markup } : {}, disable_web_page_preview: true }),
           signal: AbortSignal.timeout(4e3)
         });
-        if (!(res && res.ok === false)) return { ok: true, retry: false, why: "", threw: false };
-        return { ok: false, retry: res.status >= 500 || res.status === 429, why: `Telegram answered ${res.status}`, threw: false };
+        if (!(res && res.ok === false)) return { ok: true, retry: false, why: "", threw: false, status: 200 };
+        return { ok: false, retry: res.status >= 500 || res.status === 429, why: `Telegram answered ${res.status}`, threw: false, status: res.status };
       } catch (e) {
-        return { ok: false, retry: true, why: `could not reach Telegram (${cut(e?.name ?? e, 60)})`, threw: true };
+        return { ok: false, retry: true, why: `could not reach Telegram (${cut(e?.name ?? e, 60)})`, threw: true, status: 0 };
       }
     };
-    const first = await attempt(html, true);
+    const first = await attempt(html, true, o.thread);
     if (first.ok || first.threw) return first;
+    const second = await attempt(plainOf(html).slice(0, 4e3), false, o.thread);
+    if (second.ok || second.threw || !o.thread || second.status !== 400) return second;
+    topicBad(o.project, o.thread);
     return attempt(plainOf(html).slice(0, 4e3), false);
   }
-  function lose(html, r, first, failures) {
+  function lose(html, r, first, failures, o = {}) {
     const willRetry = r.retry && failures <= retryMs.length;
     try {
       console.error(`[undelivered] ${JSON.stringify({ why: r.why, attempt: failures, willRetry, firstTried: new Date(first).toISOString(), alert: plainOf(html).slice(0, 1500) })}`);
@@ -333,7 +420,7 @@ function createWatchtower(options = {}) {
       queue.shift();
       stats.failed += 1;
     }
-    queue.push({ html, first, failures });
+    queue.push({ html, first, failures, ...o });
     schedule();
   }
   function schedule() {
@@ -350,28 +437,35 @@ function createWatchtower(options = {}) {
     for (const q of queue.splice(0, queue.length)) {
       const cut1 = q.html.indexOf("\n");
       const note = `Delayed: first tried at ${clock(q.first, tz())}`;
+      const where = { thread: q.thread, project: q.project, markup: q.markup };
       const r = await deliver(cut1 < 0 ? `${q.html}
 ${note}` : `${q.html.slice(0, cut1)}
-${note}${q.html.slice(cut1)}`);
+${note}${q.html.slice(cut1)}`, where);
       if (r.ok) {
         stats.sent += 1;
         stats.late += 1;
-      } else lose(q.html, r, q.first, q.failures + 1);
+      } else lose(q.html, r, q.first, q.failures + 1, where);
     }
   }
-  async function post(html) {
+  async function post(html, o = {}) {
     if (!token() || !chat()) return;
     const first = Date.now();
-    const r = await deliver(html);
+    const project = o.project ?? app();
+    const thread = await Promise.race([topicOf(project), new Promise((done) => setTimeout(() => done(void 0), 3e3))]);
+    const where = { thread, project, markup: o.markup };
+    const r = await deliver(html, where);
     if (r.ok) {
       stats.sent += 1;
       if (queue.length) await drain();
-    } else lose(html, r, first, 1);
+    } else lose(html, r, first, 1, where);
   }
   function keepAlive(work) {
     const context = globalThis[/* @__PURE__ */ Symbol.for("@vercel/request-context")];
     context?.get?.()?.waitUntil?.(work);
   }
+  const personId = (p) => p.id ?? (p.text ? `t:${p.text.toLowerCase().slice(0, 80)}` : void 0);
+  const newId = () => Math.random().toString(36).slice(2, 10).padEnd(8, "0");
+  const tracked = () => !!options.recorder || canKeep();
   function tell(kind, fields, people = {}) {
     if (!token() || !chat()) return;
     const work = (async () => {
@@ -390,17 +484,28 @@ ${note}${q.html.slice(cut1)}`);
         const set = people.place ?? {};
         const found = (kind === "browser" || where.startsWith("/")) && where ? where : cut(fields.page, 200);
         const page = set.Page ?? (found || void 0);
+        const known = [...options.explain ?? [], ...KNOWN].find((e) => e.match.test(`${fields.message ?? ""} ${fields.stack ?? ""}`));
+        const base = kind === "rejected" ? "info" : known?.status ?? "stuck";
+        const severity = asSeverity(people.severity) ?? asSeverity(known?.severity) ?? asSeverity(options.severity?.({ kind, where: cut(fields.where, 200), message: cut(fields.message, 400), status: base })) ?? guessSeverity(kind, base, cut(fields.where, 200), cut(fields.page, 200), cut(fields.message, 400));
+        const title = kind === "slow" ? `Slow: ${where}` : kind === "rejected" ? `A form was turned away: ${where}` : `${cut(known?.means ?? fields.message ?? "An error", 110)}${where ? ` (${where})` : ""}`;
+        const quiet = severity !== "urgent" && quietNow() && canKeep();
+        record({ type: "event", app: app(), key, title: cut(title, 160), severity, kind, held: quiet, at: clockNow(), people: persons.flatMap((p) => {
+          const id = personId(p);
+          return id ? [{ id, who: p.who }] : [];
+        }).slice(0, 20) });
+        if (quiet) {
+          stats.held += 1;
+          return;
+        }
         const turn = allowed(key, persons, page, kind === "slow" ? { ms: Number(fields.ms), immediate: false, quiet: options.slowQuietMs ?? 30 * 6e4 } : {});
         if (!turn.send) return;
-        const label = kind === "error" ? "ERROR on the server" : kind === "browser" ? "CRASH on a phone or browser" : kind === "slow" ? "SLOW page or route" : "REFUSED a request";
+        const label = `${SEVERITY_LABEL[severity]} \xB7 ${kind === "error" ? "ERROR on the server" : kind === "browser" ? "CRASH on a phone or browser" : kind === "slow" ? "SLOW page or route" : "REFUSED a request"}`;
         const vercelEnv = env("VERCEL_ENV");
         const sha = env("VERCEL_GIT_COMMIT_SHA");
-        const known = [...options.explain ?? [], ...KNOWN].find((e) => e.match.test(`${fields.message ?? ""} ${fields.stack ?? ""}`));
         const plain = kind === "slow" ? ["What it means: It worked, but slowly. People wait, and some give up and leave.", "What to do: Look at that page or route (a slow database search is the usual reason). Not urgent unless it keeps happening."] : kind === "rejected" ? ["What it means: A request was turned away because a box was empty or not filled in the way we need.", "What to do: Nothing yet. If the same one keeps coming, that form is probably unclear and should be made simpler."] : known ? [`What it means: ${known.means}`, known.todo ? `What to do: ${known.todo}` : ""] : ["What it means: Not one we know yet.", "What to do: Send this whole message to whoever builds the app."];
         const peopleTotal = persons.length + turn.pending.length + turn.more;
         const times = 1 + turn.held;
         const keepsGoing = turn.held >= 5 || peopleTotal >= 3;
-        const base = kind === "rejected" ? "info" : known?.status ?? "stuck";
         const status = base !== "stuck" && keepsGoing ? "\u{1F7E0} SPREADING, fix it, then reach everyone listed" : kind === "slow" ? "\u{1F7E1} SLOW, a note" : LEVEL[base];
         const others = turn.pages.filter((x) => x !== page);
         const code = set.Code ?? codeOf(fields.stack);
@@ -418,6 +523,15 @@ ${note}${q.html.slice(cut1)}`);
           `How many: ${times === 1 ? "once" : `${times} times since the last message`}${peopleTotal > 1 ? `, ${peopleTotal} people` : peopleTotal === 1 ? ", 1 person" : ""}`
         ];
         const heldLine = turn.held > 0 ? `Also happened ${turn.held} more time${turn.held === 1 ? "" : "s"} since the last message${turn.legacy.length ? `, to: ${esc(turn.legacy.join(" | "))}` : ""}.` : "";
+        const listed = [...persons.flatMap((p) => {
+          const id = personId(p);
+          return id ? [id] : [];
+        }), ...turn.pending.flatMap((w) => {
+          const id = idOf(w) ?? (textOf(w) ? `t:${textOf(w).toLowerCase().slice(0, 80)}` : void 0);
+          return id ? [id] : [];
+        })];
+        const button = severity !== "note" && listed.length && tracked() ? newId() : void 0;
+        if (button) record({ type: "alert", app: app(), id: button, ids: listed.slice(0, 200), at: clockNow() });
         await post(fit([
           `<b>${esc(app())}</b> \xB7 ${status}`,
           label,
@@ -427,7 +541,7 @@ ${note}${q.html.slice(cut1)}`);
           ...placeRows({ app: set.App ?? `${app()}${vercelEnv ? ` (${vercelEnv})` : ""}${sha ? ` ${sha.slice(0, 7)}` : ""}`, page, others, feature: set.Feature ?? (where || void 0), code }),
           ...howRows,
           heldLine
-        ], fields.stack));
+        ], fields.stack), { markup: button ? { inline_keyboard: [[{ text: "\u2705 Followed up", callback_data: `fu:${button}` }]] } : void 0 });
       } catch {
       }
     })();
@@ -451,13 +565,13 @@ ${note}${q.html.slice(cut1)}`);
   function reportError2(where, error, extra = {}) {
     try {
       const e = error instanceof Error ? error : new Error(cut(error, 300));
-      const { who, affected, where: placeRaw, ...rest } = extra && typeof extra === "object" ? extra : {};
+      const { who, affected, severity, where: placeRaw, ...rest } = extra && typeof extra === "object" ? extra : {};
       const mine = cleanWho(who);
       const place = cleanPlace(placeRaw);
       if (placeRaw !== void 0 && !place && typeof placeRaw === "string") rest.where = placeRaw;
       const others = Array.isArray(affected) ? affected.slice(0, 200).map(cleanWho).filter((w) => !!w) : [];
       const base = { where, name: e.name, message: cut(e.message, 400), digest: error?.digest, stack: cut(e.stack, 1200) };
-      line("error", { ...base, ...rest, ...mine ? { who: mine } : {}, ...others.length ? { affected: others } : {}, ...place ? { place } : {} }, { who: mine, affected: others, place }, base);
+      line("error", { ...base, ...rest, ...mine ? { who: mine } : {}, ...others.length ? { affected: others } : {}, ...place ? { place } : {} }, { who: mine, affected: others, place, severity: asSeverity(severity) }, base);
     } catch {
     }
   }
@@ -514,18 +628,25 @@ ${note}${q.html.slice(cut1)}`);
   }
   function announce(o) {
     const project = o.project ?? app();
+    const severity = o.severity ?? "problem";
     const work = (async () => {
       try {
+        const quiet = severity !== "urgent" && quietNow() && canKeep();
+        if (severity !== "note" || quiet) record({ type: "event", app: project, key: `announce|${o.label}`.slice(0, 300), title: cut(o.label, 160), severity, kind: "announce", held: quiet, at: clockNow(), people: [] });
+        if (quiet) {
+          stats.held += 1;
+          return;
+        }
         await post(fit([
           `<b>${esc(project)}</b> \xB7 ${o.status}`,
-          o.label,
+          `${SEVERITY_LABEL[severity]} \xB7 ${o.label}`,
           `What it means: ${esc(o.means)}`,
           o.todo ? `What to do: ${esc(o.todo)}` : "",
           ...peopleRows({ who: o.who, everyone: o.everyone }),
           ...placeRows({ app: o.place?.app ?? project, page: o.place?.page, feature: o.place?.feature, code: o.place?.code }),
           "How:",
           ...o.how.map(([k, v]) => row(k, v))
-        ]));
+        ]), { project });
       } catch {
       }
     })();
@@ -536,7 +657,7 @@ ${note}${q.html.slice(cut1)}`);
     try {
       const span = formatDuration(Date.now() - stats.since);
       const snapshot = { ...stats };
-      stats.sent = stats.counted = stats.late = stats.failed = stats.slow = stats.providers = 0;
+      stats.sent = stats.counted = stats.late = stats.failed = stats.slow = stats.providers = stats.held = 0;
       stats.since = Date.now();
       await post(fit([
         `<b>${esc(app())}</b> \xB7 \u{1F7E2} ALIVE`,
@@ -546,11 +667,29 @@ ${note}${q.html.slice(cut1)}`);
         row("Repeats counted instead of sent", String(snapshot.counted)),
         row("Slow notes", String(snapshot.slow)),
         row("Provider changes", String(snapshot.providers)),
+        row("Kept for the morning digest (quiet hours)", String(snapshot.held)),
         row("Delivered late, after a retry", String(snapshot.late)),
         snapshot.failed ? `\u2757 Could not be delivered: ${snapshot.failed} (see the logs, search [undelivered])` : row("Could not be delivered", "0"),
         ...rows.map(esc)
       ]));
     } catch {
+    }
+  }
+  const say = (html, o = {}) => post(fit(html.split("\n")), o);
+  async function followedUp2(who) {
+    try {
+      const base = monitorBase();
+      if (!base || !monitorKey()) return false;
+      const ids = (Array.isArray(who) ? who : [who]).flatMap((w) => {
+        const c = cleanWho(w);
+        const id = c ? idOf(c) ?? (textOf(c) ? `t:${textOf(c).toLowerCase().slice(0, 80)}` : void 0) : void 0;
+        return id ? [id] : [];
+      });
+      if (!ids.length) return false;
+      const res = await send(`${base}/followup`, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": monitorKey() }, body: JSON.stringify({ app: app(), ids }), signal: AbortSignal.timeout(4e3) });
+      return !(res && res.ok === false);
+    } catch {
+      return false;
     }
   }
   function reportSlow2(route, ms, extra = {}) {
@@ -562,7 +701,7 @@ ${note}${q.html.slice(cut1)}`);
       const place = cleanPlace(extra?.where);
       const fields = { where: cut(route, 200), ms: Math.round(ms), limitMs: limit, page: cut(extra?.page, 200) || void 0 };
       stats.slow += 1;
-      line("slow", { ...fields, ...mine ? { who: mine } : {}, ...others.length ? { affected: others } : {} }, { who: mine, affected: others, place }, fields);
+      line("slow", { ...fields, ...mine ? { who: mine } : {}, ...others.length ? { affected: others } : {} }, { who: mine, affected: others, place, severity: asSeverity(extra?.severity) }, fields);
     } catch {
     }
   }
@@ -676,6 +815,7 @@ ${note}${q.html.slice(cut1)}`);
       }[state];
       await announce({
         project,
+        severity: state === "problem" ? "urgent" : state === "warning" ? "problem" : "note",
         status: view.status,
         label: `PROVIDER HEALTH: ${provider}`,
         means: view.means,
@@ -702,17 +842,22 @@ ${note}${q.html.slice(cut1)}`);
     const state = days <= 0 ? "problem" : days <= (o.warnDays ?? 14) ? "warning" : "ok";
     return reportProvider2(provider, o.check ?? "API key", state, days <= 0 ? `The key expired on ${new Date(at).toISOString().slice(0, 10)}.` : `The key expires in ${days} day${days === 1 ? "" : "s"}, on ${new Date(at).toISOString().slice(0, 10)}.`, o);
   };
-  return { reportError: reportError2, reportRejected: reportRejected2, reportBrowserError: reportBrowserError2, handleBrowserErrorReport: handleBrowserErrorReport2, handleErrorReportTest: handleErrorReportTest2, onRequestError: onRequestError2, watchConsole: watchConsole2, setWho: setWho2, reportSlow: reportSlow2, timed: timed2, timedHandler: timedHandler2, healthCheck: healthCheck2, checkIn: checkIn2, reportProvider: reportProvider2, providerBalance: providerBalance2, providerSender: providerSender2, providerKeyExpiry: providerKeyExpiry2, sendDigest: sendDigest2, announce, flush: drain, providerStates, queue, register: register2 };
+  return { reportError: reportError2, reportRejected: reportRejected2, reportBrowserError: reportBrowserError2, handleBrowserErrorReport: handleBrowserErrorReport2, handleErrorReportTest: handleErrorReportTest2, onRequestError: onRequestError2, watchConsole: watchConsole2, setWho: setWho2, reportSlow: reportSlow2, timed: timed2, timedHandler: timedHandler2, healthCheck: healthCheck2, checkIn: checkIn2, reportProvider: reportProvider2, providerBalance: providerBalance2, providerSender: providerSender2, providerKeyExpiry: providerKeyExpiry2, sendDigest: sendDigest2, announce, say, followedUp: followedUp2, flush: drain, providerStates, queue, register: register2 };
 }
 var watchtower = createWatchtower();
-var { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, register } = watchtower;
+var { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, register, followedUp } = watchtower;
 
 export {
   KNOWN,
+  cut,
+  esc,
+  whoLines,
   LEVEL,
   parseDuration,
   formatDuration,
   clock,
+  SEVERITY_LABEL,
+  fit,
   createWatchtower,
   reportError,
   reportRejected,
@@ -732,5 +877,6 @@ export {
   providerSender,
   providerKeyExpiry,
   sendDigest,
-  register
+  register,
+  followedUp
 };

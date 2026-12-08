@@ -340,7 +340,7 @@ test("every alert starts with the project and a status, then Who, Where, How in 
   await settle();
   const lines = sent[0].split("\n");
   assert.equal(lines[0], "<b>shop.example.com</b> · 🔴 STUCK, reach out now");
-  assert.equal(lines[1], "ERROR on the server");
+  assert.equal(lines[1], "⚠️ PROBLEM · ERROR on the server");
   const at = (h) => lines.indexOf(h);
   assert.ok(at("Who:") > 1 && at("Who:") < at("Where:") && at("Where:") < at("How:"));
   for (const l of ["App: shop.example.com", "Page: not known", "Feature: POST /api/upload"]) assert.ok(lines.includes(l), l);
