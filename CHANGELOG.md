@@ -26,8 +26,7 @@ Update the package. Nothing existing changes. To use the new things:
   new ones included, is watched from its first deploy. Previews and local development never register. A registered app with no `/api/health`
   yet is told once as a to-do ("NO HEALTH ROUTE"), not as an outage; one deleted for good is forgotten after two weeks down. The monitor's
   `WATCHTOWER_APPS` is now optional, and `WATCHTOWER_IGNORE` names apps never to watch. New: `register`, option `healthUrl`.
-- **A ready-made monitor project, `monitor/`** (Next, deploys to Vercel with Root Directory `monitor`): the route, the cron in `vercel.json`, MongoDB for the
-  state, and the apps and jobs set by environment variables. Nothing to write.
+- **The monitor is its own small project** (Next, on Vercel): the route, the cron, MongoDB for the state, and the apps and jobs set by environment variables.
 - **The monitor runs on Vercel too.** `vercelMonitor(options)` gives two route handlers; a Vercel Cron job calls `.../tick` every five minutes,
   and the state is kept in a `store` you give it (for example MongoDB) instead of a file. Each call reads the state first and writes it after.
   Alerts that could not be delivered are kept in the stored state and sent by the next run. In the apps, set `WATCHTOWER_MONITOR_URL` to the

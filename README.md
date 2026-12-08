@@ -244,7 +244,7 @@ Add `WATCHTOWER_MONITOR_URL` (where the monitor listens, port 8787 or `PORT`) an
 
 #### On Vercel, with no always-on server
 
-**The ready-made project is in the [`monitor/`](monitor) folder of this repository: deploy it as its own Vercel project with Root Directory `monitor`, and set the environment variables in its `.env.example`.** What it contains, if you would rather write it yourself:
+**Run it as its own small Vercel project** (nothing else in your apps changes). What it contains:
 
 The monitor can run on Vercel too, in its own small project. Nothing stays on between requests there, so the state lives in a database
 you give it (`store`), and a Vercel Cron job runs the check. `app/api/watchtower/[...path]/route.ts`:
