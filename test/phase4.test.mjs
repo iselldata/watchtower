@@ -75,17 +75,17 @@ const esi = { Name: "Esi Owusu", Phone: "+233551234567", Account: "esi" };
 
 // ---- 1. buttons under an alert ------------------------------------------------------------------------------------------------------
 
-test("1. buttons: an alert that names one person has Call, WhatsApp, Open in admin, Contacted, Handled, Fixed and Mute 1 hour", async () => {
+test("1. buttons: an alert that names one person has Call, WhatsApp, Admin, Contacted, Handled, Fixed and Mute, two to a row so they fit a phone", async () => {
   const back = quiet();
   const w = world();
   w.app("Passa").reportError("POST /api/orders", new Error("boom"), { who: ama });
   await settle(200);
   const alert = w.messages()[0];
   const rows = alert.reply_markup.inline_keyboard;
-  assert.deepEqual(rows.map((r) => r.map((b) => b.text)), [["📞 Call", "💬 WhatsApp", "🔗 Open in admin"], ["📱 Contacted", "✅ Handled", "🛠 Fixed"], ["🔕 Mute 1 hour"]]);
+  assert.deepEqual(rows.map((r) => r.map((b) => b.text)), [["📞 Call", "💬 WhatsApp"], ["🔗 Admin", "📱 Contacted"], ["✅ Handled", "🛠 Fixed"], ["🔕 Mute 1h"]]);
   const flat = rows.flat();
   assert.equal(flat.find((b) => /WhatsApp/.test(b.text)).url, "https://wa.me/233241234567", "one tap opens WhatsApp");
-  assert.equal(flat.find((b) => /Open in admin/.test(b.text)).url, "https://passa.test/admin/users/ama-test");
+  assert.equal(flat.find((b) => /Admin/.test(b.text)).url, "https://passa.test/admin/users/ama-test");
   assert.match(flat.find((b) => /Call/.test(b.text)).callback_data, /^ca:[a-z0-9]{8}$/);
   for (const b of flat) assert.ok((b.callback_data ?? "").length <= 64, "within Telegram's limit");
   back();
@@ -101,7 +101,7 @@ test("1. buttons: nobody named, no buttons; a note names people and gets only th
   const none = w.messages().find((m) => /nobody here/.test(m.text));
   const slow = w.messages().find((m) => /SLOW/.test(m.text));
   assert.equal(none.reply_markup, undefined);
-  assert.deepEqual(slow.reply_markup.inline_keyboard.map((r) => r.map((b) => b.text)), [["📞 Call", "💬 WhatsApp"], ["🔕 Mute 1 hour"]]);
+  assert.deepEqual(slow.reply_markup.inline_keyboard.map((r) => r.map((b) => b.text)), [["📞 Call", "💬 WhatsApp"], ["🔕 Mute 1h"]]);
   back();
 });
 

@@ -166,16 +166,16 @@ function keyboardFor(id, people, severity) {
     const v = pick(w, "open");
     return v && /^https:\/\/[^\s<>"]+$/i.test(v) ? v : void 0;
   };
-  const rows = [];
-  const top = [];
-  if (people.some((w) => /\d{5,}/.test(pick(w, "phone") ?? pick(w, "whatsapp") ?? ""))) top.push({ text: "\u{1F4DE} Call", callback_data: `ca:${id}` });
+  const all = [];
+  if (people.some((w) => /\d{5,}/.test(pick(w, "phone") ?? pick(w, "whatsapp") ?? ""))) all.push({ text: "\u{1F4DE} Call", callback_data: `ca:${id}` });
   const was = people.map(wa).filter((x) => !!x);
-  if (was.length) top.push(people.length === 1 ? { text: "\u{1F4AC} WhatsApp", url: was[0] } : { text: "\u{1F4AC} WhatsApp", callback_data: `wa:${id}` });
+  if (was.length) all.push(people.length === 1 ? { text: "\u{1F4AC} WhatsApp", url: was[0] } : { text: "\u{1F4AC} WhatsApp", callback_data: `wa:${id}` });
   const opens = people.map(open).filter((x) => !!x);
-  if (opens.length) top.push(people.length === 1 ? { text: "\u{1F517} Open in admin", url: opens[0] } : { text: "\u{1F517} Open in admin", callback_data: `op:${id}` });
-  if (top.length) rows.push(top);
-  if (severity !== "note") rows.push([{ text: "\u{1F4F1} Contacted", callback_data: `st:c:${id}` }, { text: "\u2705 Handled", callback_data: `st:h:${id}` }, { text: "\u{1F6E0} Fixed", callback_data: `fx:${id}` }]);
-  rows.push([{ text: "\u{1F515} Mute 1 hour", callback_data: `mu:${id}` }]);
+  if (opens.length) all.push(people.length === 1 ? { text: "\u{1F517} Admin", url: opens[0] } : { text: "\u{1F517} Admin", callback_data: `op:${id}` });
+  if (severity !== "note") all.push({ text: "\u{1F4F1} Contacted", callback_data: `st:c:${id}` }, { text: "\u2705 Handled", callback_data: `st:h:${id}` }, { text: "\u{1F6E0} Fixed", callback_data: `fx:${id}` });
+  all.push({ text: "\u{1F515} Mute 1h", callback_data: `mu:${id}` });
+  const rows = [];
+  for (let i = 0; i < all.length; i += 2) rows.push(all.slice(i, i + 2));
   return { inline_keyboard: rows };
 }
 var SEVERITIES = ["urgent", "problem", "note"];
@@ -221,6 +221,40 @@ function peopleRows(o) {
   }
   return [...whoRows.length ? whoRows : ["Who:", o.everyone ? esc(o.everyone) : "Not known"], ...block(o.affected ?? [], 0, "Affected"), ...block(o.pending ?? [], o.more ?? 0, "Also affected")];
 }
+var waLink = (v) => {
+  if (/^https?:\/\/[^\s<>"]+$/i.test(v)) return link(v, "WhatsApp");
+  const d = v.replace(/\D/g, "");
+  return d.length >= 7 ? link(`https://wa.me/${d}`, "WhatsApp") : void 0;
+};
+function contactLine(w) {
+  const name = pick(w, "name") ?? Object.entries(w).find(([k, v]) => !!v && k.toLowerCase() !== "repeat")?.[1] ?? "someone";
+  const phone = pick(w, "phone");
+  const wa = pick(w, "whatsapp");
+  const parts = [esc(name)];
+  if (phone) parts.push(reach("phone", phone) ?? esc(phone));
+  if (wa) parts.push(waLink(wa) ?? esc(wa));
+  const prefers = pick(w, "how they like to be reached");
+  if (prefers) parts.push(`prefers: ${esc(cut(prefers, 60))}`);
+  return `\u{1F464} ${parts.join(" \xB7 ")}`;
+}
+function peopleLines(o) {
+  const all = [...o.who ? [o.who] : [], ...o.extra ?? []];
+  if (!all.length) return [o.everyone ? `\u{1F464} ${esc(o.everyone)}` : "\u{1F464} Not known"];
+  const rows = [];
+  for (const w of all.slice(0, 3)) {
+    rows.push(contactLine(w));
+    const again = pick(w, "repeat");
+    if (again) rows.push(`   \u26A0\uFE0F ${esc(again)}`);
+  }
+  const left = Math.max(0, all.length - 3) + (o.more ?? 0);
+  if (left) rows.push(`and ${left} more (\u{1F4DE} Call or Details show everyone)`);
+  return rows;
+}
+function folded(top, details, stack) {
+  const head = top.filter(Boolean).join("\n");
+  return `${head}
+<blockquote expandable>${fit(["Details:", ...details], stack, Math.max(600, MAX_MESSAGE - head.length - 60))}</blockquote>`;
+}
 function placeRows(o) {
   const others = o.others ?? [];
   return [
@@ -232,12 +266,12 @@ function placeRows(o) {
     `Code: ${o.code ? esc(o.code) : "not known"}`
   ];
 }
-function fit(rows, stack) {
+function fit(rows, stack, max = MAX_MESSAGE) {
   const head = rows.filter(Boolean);
-  while (head.join("\n").length > MAX_MESSAGE && head.length > 3) head.pop();
+  while (head.join("\n").length > max && head.length > 3) head.pop();
   let tail = "";
   if (stack) {
-    const space = MAX_MESSAGE - head.join("\n").length - 2;
+    const space = max - head.join("\n").length - 2;
     for (let n = 900; n >= 40; n = Math.floor(n * 0.8)) {
       const text = esc(cut(stack, n));
       if (text.length <= space) {
@@ -587,11 +621,13 @@ ${note}${q.html.slice(cut1)}`, where);
           const n = repeats[whoId(w) ?? ""];
           return n && n >= 2 ? { ...w, Repeat: `${ORDINAL[n] ?? `${n}th`} problem in 30 days, needs extra care` } : w;
         };
-        await post(fit([
+        await post(folded([
           `<b>${esc(app())}</b> \xB7 ${status}`,
           label,
           turn.again ? "Same problem again, to someone new." : "",
-          ...plain.map(esc),
+          ...peopleLines({ who: who ? mark(who) : void 0, extra: [...affected.map(mark), ...turn.pending.map(mark)], more: turn.more }),
+          ...plain.map(esc)
+        ], [
           ...peopleRows({ who: who ? mark(who) : void 0, affected: affected.map(mark), pending: turn.pending.map(mark), more: turn.more }),
           ...placeRows({ app: set.App ?? `${app()}${vercelEnv ? ` (${vercelEnv})` : ""}${sha ? ` ${sha.slice(0, 7)}` : ""}`, page, others, feature: set.Feature ?? (where || void 0), code }),
           ...howRows,
@@ -692,11 +728,13 @@ ${note}${q.html.slice(cut1)}`, where);
           stats.held += 1;
           return;
         }
-        await post(fit([
+        await post(folded([
           `<b>${esc(project)}</b> \xB7 ${o.status}`,
           `${SEVERITY_LABEL[severity]} \xB7 ${o.label}`,
+          ...peopleLines({ who: o.who, everyone: o.everyone }),
           `What it means: ${esc(o.means)}`,
-          o.todo ? `What to do: ${esc(o.todo)}` : "",
+          o.todo ? `What to do: ${esc(o.todo)}` : ""
+        ], [
           ...peopleRows({ who: o.who, everyone: o.everyone }),
           ...placeRows({ app: o.place?.app ?? project, page: o.place?.page, feature: o.place?.feature, code: o.place?.code }),
           "How:",

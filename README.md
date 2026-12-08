@@ -411,15 +411,18 @@ Phase 4 turns "who do I call?" into a list you work through. It needs the monito
 ### 1. Buttons on every alert that names people
 
 ```
-[📞 Call] [💬 WhatsApp] [🔗 Open in admin]
-[📱 Contacted] [✅ Handled] [🛠 Fixed]
-[🔕 Mute 1 hour]
+[📞 Call]      [💬 WhatsApp]
+[🔗 Admin]     [📱 Contacted]
+[✅ Handled]   [🛠 Fixed]
+[🔕 Mute 1h]
 ```
 
+Two to a row, so every label fits on a phone.
+
 - **Call:** Telegram does not allow phone links in buttons, so Call sends the number(s) back as a message you tap. With one person, **WhatsApp** and
-  **Open in admin** open straight away (`wa.me`, and the person's `Open` link); with several they send everyone's links in one message.
+  **Admin** (the person's `Open` link) open straight away (`wa.me`, and the person's `Open` link); with several they send everyone's links in one message.
 - **Contacted** and **Handled** move the status of everyone the alert named. **Fixed** is the whole problem (see 3).
-- **Mute 1 hour** stops that problem being sent for an hour (the next alert about it is dropped). It is still counted for the digest.
+- **Mute 1h** stops that problem being sent for an hour (the next alert about it is dropped). It is still counted for the digest.
 - A note that names people gets only the contact buttons and Mute. An alert that names nobody has no buttons.
 - If Telegram ever refuses a button, the alert is sent without it, so a bad link never costs you the alert.
 
@@ -450,7 +453,9 @@ Marked fixed: Error in POST /api/orders/messages
 The message each one gets (nothing is sent until you tap Send):
 “Hi Ama, the problem with your order messages is fixed. Sorry for the trouble.”
 It goes from Passa, by WhatsApp where they have it, else SMS.
-[✅ Send to 2 people] [✏️ Change the text] [Cancel]
+[✅ Send to 2 people]
+[✏️ Change the text]
+[Cancel]
 ```
 
 **You approve the text every time**: nothing is sent until you tap Send, and "Change the text" lets you reply with your own (use `{name}` for their first name; 5 to 300 characters).
@@ -549,28 +554,25 @@ file and function in our code) and **How** (what they were doing, what they saw,
 and how many people or times).
 The line under the first says how much it matters (🚨 urgent, ⚠️ problem or 📝 note, see Fewer, better alerts).
 
+A short top, then everything else folded away. On top, what you need to act: who to contact (name, a number to tap, a WhatsApp link, and how they like to be
+reached if the app says), what it means and what to do. **Details** is a block you tap open (Telegram's expandable quote; a client that cannot fold shows it all).
+
 ```
-shop.example.com · 🔴 STUCK, reach out now
+Passa · 🔴 STUCK, reach out now
 🚨 URGENT · ERROR on the server
+👤 Ama Mensah · +233241234567 · WhatsApp
+   ⚠️ Third problem in 30 days, needs extra care
+👤 Kofi Boateng · +233201112222
 What it means: A mistake in our own code: a screen asked for something that was not there. It is not their fault.
 What to do: Tell them we are on it, and send this whole message to whoever builds the app.
-Who:
-Name: Ama Mensah
-Phone: +233 24 123 4567        <- tap to call
-WhatsApp: +233241234567        <- tap to chat
-Account: acc_8f3a
-Where:
-App: shop.example.com (production) a1b2c3d
-Page: /shop/ama/products
-Also seen on: /shop/ama/orders, /shop/kofi/products
-Feature: POST /api/products
-Code: saveProduct in .next/server/app/api/products/route.js:41
-How:
-Doing: Running POST /api/products
-Saw: The action did not go through
-Cause: Cannot read properties of undefined (reading 'price')
-How many: 3 times since the last message, 2 people
+▾ Details:
+  Who:      Name, Phone, WhatsApp, Account, Open ... and everyone affected
+  Where:    App, Page, Also seen on, Feature, Code
+  How:      Doing, Saw, Cause, Device, How many
+  (the technical trace)
 ```
+
+With more than three people the top shows three and "and N more": 📞 Call and Details show everyone.
 
 ### The status
 

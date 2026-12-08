@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.2
+
+Shorter alerts, and buttons that fit a phone.
+
+- **Short top, details folded.** An alert shows the person to contact (name, a number to tap, a WhatsApp link, "prefers: ..." when the app says how they like to be reached),
+  what it means and what to do. Who in full, Where, How, the cause and the trace sit in an expandable **Details** block. Up to three people on top, then "and N more".
+  The monitor's own alerts (down, jobs, providers) are laid out the same way. Nothing was removed, only folded.
+- **Two buttons to a row**, with shorter labels (Admin, Mute 1h), so none is cut off on a phone. The Send, Change the text and Cancel buttons under a fixed message have a row each.
+
 ## 0.6.1
 
 Fixes duplicate topics and repeated "NEW APP" messages.

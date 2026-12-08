@@ -104,7 +104,7 @@ declare function parseDuration(value: unknown, fallback: number): number;
 declare function formatDuration(ms: number): string;
 declare function clock(ms: number, timeZone?: string, now?: number): string;
 declare const SEVERITY_LABEL: Record<Severity, string>;
-declare function fit(rows: string[], stack?: unknown): string;
+declare function fit(rows: string[], stack?: unknown, max?: number): string;
 declare function createWatchtower(options?: WatchtowerOptions): {
     reportError: (where: string, error: unknown, extra?: WatchExtra) => void;
     reportRejected: (where: string, issues: Issue[]) => void;

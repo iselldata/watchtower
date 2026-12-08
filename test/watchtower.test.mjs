@@ -138,9 +138,11 @@ test("a known problem leads with what it means and what to do, in plain words, b
   reportBrowserError({ where: "/start", message: "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node." }, "Android");
   await new Promise((r) => setTimeout(r, 30));
   const lines = sent[0].split("\n");
-  assert.match(lines[2], /^What it means: .*translator/);
-  assert.match(lines[3], /^What to do: Ask them to switch off Translate/);
-  assert.ok(lines.findIndex((l) => l.startsWith("Where:")) > 3);
+  assert.equal(lines[2], "👤 Not known");
+  assert.match(lines[3], /^What it means: .*translator/);
+  assert.match(lines[4], /^What to do: Ask them to switch off Translate/);
+  assert.ok(lines.findIndex((l) => l.startsWith("Where:")) > 4, "Where and the rest are folded under Details");
+  assert.ok(lines[5].startsWith("<blockquote expandable>Details:"));
 });
 
 test("a problem nobody has explained yet says so, and a refused request is told apart", async () => {
@@ -194,7 +196,7 @@ test("the message is sent as HTML and anything a name can hold is escaped", asyn
   assert.doesNotMatch(t, /href="javascript/);
   assert.match(t, /Cause: a &lt;b&gt;bold&lt;\/b&gt; &amp; &lt;a href=x&gt;/);
   // Every tag left in the message is one of ours.
-  assert.deepEqual([...t.matchAll(/<[^>]*>/g)].map((m) => m[0]).filter((x) => !/^<\/?(a( href="[^"<>]*")?|b)>$/.test(x)), []);
+  assert.deepEqual([...t.matchAll(/<[^>]*>/g)].map((m) => m[0]).filter((x) => !/^<\/?(a( href="[^"<>]*")?|b|blockquote( expandable)?)>$/.test(x)), []);
 });
 
 test("every value is cut to 200 characters", async () => {

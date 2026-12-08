@@ -5,7 +5,7 @@ import {
   formatDuration,
   parseDuration,
   reach
-} from "./chunk-IAMVEJIE.js";
+} from "./chunk-A24G7QNJ.js";
 
 // src/monitor.ts
 import { createServer } from "http";
@@ -303,7 +303,7 @@ None. Everyone is looked after.` };
         sample ? `\u201C${esc(d.text.replace(/\{name\}/g, firstName(sample.who)))}\u201D` : esc(d.text),
         `It goes from ${esc(d.app)}, by WhatsApp where they have it, else SMS.`
       ].join("\n"),
-      markup: { inline_keyboard: [[{ text: `\u2705 Send to ${peopleWord(items.length)}`, callback_data: `sd:${d.id}` }, { text: "\u270F\uFE0F Change the text", callback_data: `ed:${d.id}` }], [{ text: "Cancel", callback_data: `cx:${d.id}` }]] }
+      markup: { inline_keyboard: [[{ text: `\u2705 Send to ${peopleWord(items.length)}`, callback_data: `sd:${d.id}` }], [{ text: "\u270F\uFE0F Change the text", callback_data: `ed:${d.id}` }], [{ text: "Cancel", callback_data: `cx:${d.id}` }]] }
     };
   }
   async function tapped(update) {

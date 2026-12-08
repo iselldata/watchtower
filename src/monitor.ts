@@ -430,7 +430,7 @@ export function createMonitor(options: MonitorOptions = {}) {
         sample ? `“${esc(d.text.replace(/\{name\}/g, firstName(sample.who)))}”` : esc(d.text),
         `It goes from ${esc(d.app)}, by WhatsApp where they have it, else SMS.`,
       ].join("\n"),
-      markup: { inline_keyboard: [[{ text: `✅ Send to ${peopleWord(items.length)}`, callback_data: `sd:${d.id}` }, { text: "✏️ Change the text", callback_data: `ed:${d.id}` }], [{ text: "Cancel", callback_data: `cx:${d.id}` }]] },
+      markup: { inline_keyboard: [[{ text: `✅ Send to ${peopleWord(items.length)}`, callback_data: `sd:${d.id}` }], [{ text: "✏️ Change the text", callback_data: `ed:${d.id}` }], [{ text: "Cancel", callback_data: `cx:${d.id}` }]] },
     };
   }
 

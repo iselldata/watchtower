@@ -340,16 +340,17 @@ function keyboardFor(id: string, people: WatchWho[], severity: Severity): unknow
     const v = pick(w, "open");
     return v && /^https:\/\/[^\s<>"]+$/i.test(v) ? v : undefined;
   };
-  const rows: unknown[][] = [];
-  const top: unknown[] = [];
-  if (people.some((w) => /\d{5,}/.test(pick(w, "phone") ?? pick(w, "whatsapp") ?? ""))) top.push({ text: "📞 Call", callback_data: `ca:${id}` });
+  // Two to a row, so every label fits on a phone.
+  const all: unknown[] = [];
+  if (people.some((w) => /\d{5,}/.test(pick(w, "phone") ?? pick(w, "whatsapp") ?? ""))) all.push({ text: "📞 Call", callback_data: `ca:${id}` });
   const was = people.map(wa).filter((x): x is string => !!x);
-  if (was.length) top.push(people.length === 1 ? { text: "💬 WhatsApp", url: was[0] } : { text: "💬 WhatsApp", callback_data: `wa:${id}` });
+  if (was.length) all.push(people.length === 1 ? { text: "💬 WhatsApp", url: was[0] } : { text: "💬 WhatsApp", callback_data: `wa:${id}` });
   const opens = people.map(open).filter((x): x is string => !!x);
-  if (opens.length) top.push(people.length === 1 ? { text: "🔗 Open in admin", url: opens[0] } : { text: "🔗 Open in admin", callback_data: `op:${id}` });
-  if (top.length) rows.push(top);
-  if (severity !== "note") rows.push([{ text: "📱 Contacted", callback_data: `st:c:${id}` }, { text: "✅ Handled", callback_data: `st:h:${id}` }, { text: "🛠 Fixed", callback_data: `fx:${id}` }]);
-  rows.push([{ text: "🔕 Mute 1 hour", callback_data: `mu:${id}` }]);
+  if (opens.length) all.push(people.length === 1 ? { text: "🔗 Admin", url: opens[0] } : { text: "🔗 Admin", callback_data: `op:${id}` });
+  if (severity !== "note") all.push({ text: "📱 Contacted", callback_data: `st:c:${id}` }, { text: "✅ Handled", callback_data: `st:h:${id}` }, { text: "🛠 Fixed", callback_data: `fx:${id}` });
+  all.push({ text: "🔕 Mute 1h", callback_data: `mu:${id}` });
+  const rows: unknown[][] = [];
+  for (let i = 0; i < all.length; i += 2) rows.push(all.slice(i, i + 2));
   return { inline_keyboard: rows };
 }
 
@@ -402,6 +403,44 @@ function peopleRows(o: { who?: WatchWho; everyone?: string; affected?: WatchWho[
   return [...(whoRows.length ? whoRows : ["Who:", o.everyone ? esc(o.everyone) : "Not known"]), ...block(o.affected ?? [], 0, "Affected"), ...block(o.pending ?? [], o.more ?? 0, "Also affected")];
 }
 
+// The first thing on an alert: who to get in touch with, on one line each, with the number to tap. Everything else folds away under it.
+const waLink = (v: string): string | undefined => {
+  if (/^https?:\/\/[^\s<>"]+$/i.test(v)) return link(v, "WhatsApp");
+  const d = v.replace(/\D/g, "");
+  return d.length >= 7 ? link(`https://wa.me/${d}`, "WhatsApp") : undefined;
+};
+function contactLine(w: WatchWho): string {
+  const name = pick(w, "name") ?? Object.entries(w).find(([k, v]) => !!v && k.toLowerCase() !== "repeat")?.[1] ?? "someone";
+  const phone = pick(w, "phone");
+  const wa = pick(w, "whatsapp");
+  const parts = [esc(name)];
+  if (phone) parts.push(reach("phone", phone) ?? esc(phone));
+  if (wa) parts.push(waLink(wa) ?? esc(wa));
+  // How they asked to be reached ("texts on 024...", "do not call") is the one thing to read before you ring, so it stays on top.
+  const prefers = pick(w, "how they like to be reached");
+  if (prefers) parts.push(`prefers: ${esc(cut(prefers, 60))}`);
+  return `👤 ${parts.join(" · ")}`;
+}
+function peopleLines(o: { who?: WatchWho; extra?: WatchWho[]; more?: number; everyone?: string }): string[] {
+  const all = [...(o.who ? [o.who] : []), ...(o.extra ?? [])];
+  if (!all.length) return [o.everyone ? `👤 ${esc(o.everyone)}` : "👤 Not known"];
+  const rows: string[] = [];
+  for (const w of all.slice(0, 3)) {
+    rows.push(contactLine(w));
+    const again = pick(w, "repeat");
+    if (again) rows.push(`   ⚠️ ${esc(again)}`);
+  }
+  const left = Math.max(0, all.length - 3) + (o.more ?? 0);
+  if (left) rows.push(`and ${left} more (📞 Call or Details show everyone)`);
+  return rows;
+}
+
+// A short top, the rest folded under "Details" (Telegram shows an expandable block; a client that cannot shows it all).
+function folded(top: string[], details: string[], stack?: unknown): string {
+  const head = top.filter(Boolean).join("\n");
+  return `${head}\n<blockquote expandable>${fit(["Details:", ...details], stack, Math.max(600, MAX_MESSAGE - head.length - 60))}</blockquote>`;
+}
+
 function placeRows(o: { app: string; page?: string; others?: string[]; feature?: string; code?: string }): string[] {
   const others = o.others ?? [];
   return [
@@ -415,12 +454,12 @@ function placeRows(o: { app: string; page?: string; others?: string[]; feature?:
 }
 
 // One message is at most 3800 characters: the technical part gives way first, then the last lines.
-export function fit(rows: string[], stack?: unknown): string {
+export function fit(rows: string[], stack?: unknown, max = MAX_MESSAGE): string {
   const head = rows.filter(Boolean);
-  while (head.join("\n").length > MAX_MESSAGE && head.length > 3) head.pop();
+  while (head.join("\n").length > max && head.length > 3) head.pop();
   let tail = "";
   if (stack) {
-    const space = MAX_MESSAGE - head.join("\n").length - 2;
+    const space = max - head.join("\n").length - 2;
     for (let n = 900; n >= 40; n = Math.floor(n * 0.8)) {
       const text = esc(cut(stack, n));
       if (text.length <= space) {
@@ -848,11 +887,14 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
           const n = repeats[whoId(w) ?? ""];
           return n && n >= 2 ? { ...w, Repeat: `${ORDINAL[n] ?? `${n}th`} problem in 30 days, needs extra care` } : w;
         };
-        await post(fit([
+        // On top, what you need to act: the person to contact, what it means and what to do. Where, How and the code fold away under Details.
+        await post(folded([
           `<b>${esc(app())}</b> · ${status}`,
           label,
           turn.again ? "Same problem again, to someone new." : "",
+          ...peopleLines({ who: who ? mark(who) : undefined, extra: [...affected.map(mark), ...turn.pending.map(mark)], more: turn.more }),
           ...plain.map(esc),
+        ], [
           ...peopleRows({ who: who ? mark(who) : undefined, affected: affected.map(mark), pending: turn.pending.map(mark), more: turn.more }),
           ...placeRows({ app: set.App ?? `${app()}${vercelEnv ? ` (${vercelEnv})` : ""}${sha ? ` ${sha.slice(0, 7)}` : ""}`, page, others, feature: set.Feature ?? (where || undefined), code }),
           ...howRows,
@@ -987,11 +1029,13 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
           stats.held += 1;
           return;
         }
-        await post(fit([
+        await post(folded([
           `<b>${esc(project)}</b> · ${o.status}`,
           `${SEVERITY_LABEL[severity]} · ${o.label}`,
+          ...peopleLines({ who: o.who, everyone: o.everyone }),
           `What it means: ${esc(o.means)}`,
           o.todo ? `What to do: ${esc(o.todo)}` : "",
+        ], [
           ...peopleRows({ who: o.who, everyone: o.everyone }),
           ...placeRows({ app: o.place?.app ?? project, page: o.place?.page, feature: o.place?.feature, code: o.place?.code }),
           "How:",
