@@ -9,7 +9,8 @@ export interface WatchtowerOptions {
   // Default: the TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables. Without both, nothing is sent and the logs still get everything.
   token?: string;
   chatId?: string;
-  // Named in every message so one bot can serve every app. Default: the address the host gives the deployment, else "local".
+  // The app's name, the first word of every alert (for example "Passa"). Set it here or with WATCHTOWER_APP. It is never taken from the
+  // deployment's address, host or VERCEL_URL: those change with every deploy, and so would the name.
   app?: string;
   // The same problem is sent once, then counted, and mentioned again after this long. Default five minutes.
   quietMs?: number;
@@ -44,13 +45,13 @@ export interface WatchtowerOptions {
   // Default 22 to 7. `false` turns it off. This needs the monitor (monitorUrl and monitorKey), which keeps what waits; without one nothing
   // can be kept safely, so alerts are sent at once, as before.
   quietHours?: { from: number; to: number } | false;
-  // The Telegram topic (message_thread_id) this app's alerts go to, for a group with topics. Default: the TELEGRAM_TOPIC_ID variable, else
-  // the monitor makes one topic per app, named after the app, the first time it is needed.
+  // The Telegram topic (message_thread_id) this app's alerts go to, for a group with topics. Set it here or with WATCHTOWER_TOPIC_ID. Topics are
+  // never made on the fly: make it once with `npx watchtower-topic create <App>` and save the id. Without it alerts go to the group's General topic
+  // with a line saying the topic is not set up yet. WATCHTOWER_TOPIC_ID=none says this chat has no topics, so nothing is said.
   topicId?: number;
-  // For the monitor itself: how to find the topic of any app by name, where to put what waits for the morning, and what to do about a topic
-  // that no longer exists. Apps do not set these.
+  // For the monitor itself: where each app's topic is (the apps tell it when they register), and where to put what waits for the morning.
+  // Apps do not set these.
   topicFor?: (project: string) => number | undefined | Promise<number | undefined>;
-  topicGone?: (project: string, id: number) => void;
   recorder?: (event: WatchEvent) => void | AlertAnswer | Promise<void | AlertAnswer>;
   // Where the monitor sends "it is fixed" messages for this app (see notifyHandler). Default: WATCHTOWER_NOTIFY_URL, else
   // https://<the app's production address>/api/watchtower/notify.
@@ -479,7 +480,8 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
   const quietMs = options.quietMs ?? 5 * 60_000;
   const perMinute = options.perMinute ?? 12;
   const send = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
-  const app = () => options.app ?? env("VERCEL_PROJECT_PRODUCTION_URL") ?? env("VERCEL_URL") ?? "local";
+  const named = () => options.app ?? env("WATCHTOWER_APP");
+  const app = () => named() ?? "Unnamed app";
 
   // Each server keeps its own count, which is enough to stop one bug on a busy shop being a flood. For each problem it also keeps who it
   // happened to: the people already named in a message (shown), and those not named yet because their repeat was held back (pending).
@@ -641,48 +643,34 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     }
   }
 
-  // One topic per app in a group with topics. Asked of the monitor once and remembered; where the monitor cannot be asked, or the chat has
-  // no topics, alerts simply go to the main chat.
-  const topics = new Map<string, { id?: number; until: number }>();
+  // The topic is a setting, never something made on the fly: this app's own is WATCHTOWER_TOPIC_ID. For another app's alert (the monitor's)
+  // the `topicFor` option says where it is. No id means the group's General topic.
+  const fixedTopic = (): number | undefined => {
+    const v = options.topicId ?? Number(env("WATCHTOWER_TOPIC_ID") ?? env("TELEGRAM_TOPIC_ID"));
+    return Number.isInteger(v) && v > 1 ? v : undefined;
+  };
+  const noTopicsHere = () => /^(none|off|0)$/i.test(env("WATCHTOWER_TOPIC_ID") ?? "");
   async function topicOf(project: string): Promise<number | undefined> {
     try {
       if (options.topicFor) return await options.topicFor(project);
-      const fixed = options.topicId ?? Number(env("TELEGRAM_TOPIC_ID"));
-      if (project === app() && Number.isInteger(fixed) && fixed > 1) return fixed;
-      const base = monitorBase();
-      if (!base || !monitorKey()) return undefined;
-      const hit = topics.get(project);
-      if (hit && hit.until > Date.now()) return hit.id;
-      let id: number | undefined;
-      let wait = 60_000;
-      try {
-        const res = await send(`${base}/topic`, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": monitorKey() }, body: JSON.stringify({ app: project }), signal: AbortSignal.timeout(2500) });
-        if (res && res.ok !== false) {
-          const n = Number(((await res.json()) as { thread?: unknown })?.thread);
-          id = Number.isInteger(n) && n > 1 ? n : undefined;
-          wait = id ? 6 * 3_600_000 : 10 * 60_000;
-        }
-      } catch {
-        // The monitor could not be asked: the alert goes to the main chat, and we ask again in a minute.
-      }
-      topics.set(project, { id, until: Date.now() + wait });
-      return id;
+      return project === app() ? fixedTopic() : undefined;
     } catch {
       return undefined;
     }
   }
 
+  // A topic that was deleted: the alert still goes to General, and it is said in the logs.
   function topicBad(project: string | undefined, id: number) {
     try {
-      if (!project) return;
-      topics.set(project, { until: Date.now() + 10 * 60_000 });
-      if (options.topicGone) return options.topicGone(project, id);
-      const base = monitorBase();
-      if (base && monitorKey()) keepAlive(send(`${base}/topic`, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": monitorKey() }, body: JSON.stringify({ app: project, bad: id }), signal: AbortSignal.timeout(2500) }).catch(() => undefined));
+      console.warn(`[watchtower] the Telegram topic ${id} for ${project ?? "this app"} does not exist any more: alerts go to General until WATCHTOWER_TOPIC_ID is fixed`);
     } catch {
       // Not worth a second problem.
     }
   }
+
+  // Said once per server start in a message that goes to General because the app has no topic yet, so the gap is seen and fixed.
+  const toldNoTopic = new Set<string>();
+  const noTopicLine = (project: string) => `ℹ️ ${esc(project)} has no Telegram topic yet: run <code>npx watchtower-topic create ${esc(project)}</code> and save the id as WATCHTOWER_TOPIC_ID.`;
 
   // One try at Telegram. The message is HTML so a phone number can be tapped; if Telegram refuses it, the same words go again as plain
   // text, which still reaches the owner (Telegram makes phone numbers in plain text tappable too). `retry` says whether trying again can help.
@@ -768,6 +756,12 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     const first = Date.now();
     const project = o.project ?? app();
     const thread = await Promise.race([topicOf(project), new Promise<undefined>((done) => setTimeout(() => done(undefined), 3000))]);
+    // A group with topics, an app with none: it is posted in General with the app's name first, and told once that the topic is missing.
+    if (!thread && /^-100/.test(String(chat())) && !noTopicsHere() && !toldNoTopic.has(project) && (options.topicFor || project === app())) {
+      toldNoTopic.add(project);
+      const cut1 = html.indexOf("\n");
+      html = cut1 < 0 ? `${html}\n${noTopicLine(project)}` : `${html.slice(0, cut1)}\n${noTopicLine(project)}${html.slice(cut1)}`;
+    }
     const where = { thread, project, markup: o.markup };
     const r = await deliver(html, where);
     if (r.ok) {
@@ -1182,12 +1176,17 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
   // The app tells the monitor it exists, so nobody has to keep a list of apps. It sends the app's name and health address once each time the server
   // starts (watchConsole does this for you), only from production, and only when WATCHTOWER_MONITOR_URL is set. A new app is watched from then on.
   let registered = false;
+  let warnedUnnamed = false;
   async function register(o: { url?: string } = {}): Promise<boolean> {
     try {
       const base = options.monitorUrl ?? env("WATCHTOWER_MONITOR_URL");
       const name = app();
       const vercelEnv = env("VERCEL_ENV");
-      if (!base || name === "local" || (registered && !o.url) || (vercelEnv && vercelEnv !== "production")) return false;
+      if (base && !named() && !warnedUnnamed) {
+        warnedUnnamed = true;
+        console.warn("[watchtower] WATCHTOWER_APP is not set, so this app is not registered with the monitor. Set it to the app's name, for example Passa.");
+      }
+      if (!base || !named() || (registered && !o.url) || (vercelEnv && vercelEnv !== "production")) return false;
       const host = env("VERCEL_PROJECT_PRODUCTION_URL");
       const url = o.url ?? options.healthUrl ?? env("WATCHTOWER_HEALTH_URL") ?? (host ? `https://${host}/api/health` : undefined);
       if (!url) return false;
@@ -1195,7 +1194,7 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
       const res = await send(`${base.replace(/\/$/, "")}/register`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-watchtower-key": options.monitorKey ?? env("WATCHTOWER_MONITOR_KEY") ?? "" },
-        body: JSON.stringify({ app: name, url, notify: options.notifyUrl ?? env("WATCHTOWER_NOTIFY_URL") ?? (host ? `https://${host}/api/watchtower/notify` : undefined) }),
+        body: JSON.stringify({ app: name, url, topic: fixedTopic(), notify: options.notifyUrl ?? env("WATCHTOWER_NOTIFY_URL") ?? (host ? `https://${host}/api/watchtower/notify` : undefined) }),
         signal: AbortSignal.timeout(4000),
       });
       return !(res && res.ok === false);

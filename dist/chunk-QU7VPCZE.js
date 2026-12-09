@@ -291,7 +291,8 @@ function createWatchtower(options = {}) {
   const quietMs = options.quietMs ?? 5 * 6e4;
   const perMinute = options.perMinute ?? 12;
   const send = options.fetch ?? ((...args) => fetch(...args));
-  const app = () => options.app ?? env("VERCEL_PROJECT_PRODUCTION_URL") ?? env("VERCEL_URL") ?? "local";
+  const named = () => options.app ?? env("WATCHTOWER_APP");
+  const app = () => named() ?? "Unnamed app";
   const seen = /* @__PURE__ */ new Map();
   let whoFn = options.who;
   let windowStart = 0;
@@ -420,43 +421,27 @@ function createWatchtower(options = {}) {
       return void 0;
     }
   }
-  const topics = /* @__PURE__ */ new Map();
+  const fixedTopic = () => {
+    const v = options.topicId ?? Number(env("WATCHTOWER_TOPIC_ID") ?? env("TELEGRAM_TOPIC_ID"));
+    return Number.isInteger(v) && v > 1 ? v : void 0;
+  };
+  const noTopicsHere = () => /^(none|off|0)$/i.test(env("WATCHTOWER_TOPIC_ID") ?? "");
   async function topicOf(project) {
     try {
       if (options.topicFor) return await options.topicFor(project);
-      const fixed = options.topicId ?? Number(env("TELEGRAM_TOPIC_ID"));
-      if (project === app() && Number.isInteger(fixed) && fixed > 1) return fixed;
-      const base = monitorBase();
-      if (!base || !monitorKey()) return void 0;
-      const hit = topics.get(project);
-      if (hit && hit.until > Date.now()) return hit.id;
-      let id;
-      let wait = 6e4;
-      try {
-        const res = await send(`${base}/topic`, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": monitorKey() }, body: JSON.stringify({ app: project }), signal: AbortSignal.timeout(2500) });
-        if (res && res.ok !== false) {
-          const n = Number((await res.json())?.thread);
-          id = Number.isInteger(n) && n > 1 ? n : void 0;
-          wait = id ? 6 * 36e5 : 10 * 6e4;
-        }
-      } catch {
-      }
-      topics.set(project, { id, until: Date.now() + wait });
-      return id;
+      return project === app() ? fixedTopic() : void 0;
     } catch {
       return void 0;
     }
   }
   function topicBad(project, id) {
     try {
-      if (!project) return;
-      topics.set(project, { until: Date.now() + 10 * 6e4 });
-      if (options.topicGone) return options.topicGone(project, id);
-      const base = monitorBase();
-      if (base && monitorKey()) keepAlive(send(`${base}/topic`, { method: "POST", headers: { "content-type": "application/json", "x-watchtower-key": monitorKey() }, body: JSON.stringify({ app: project, bad: id }), signal: AbortSignal.timeout(2500) }).catch(() => void 0));
+      console.warn(`[watchtower] the Telegram topic ${id} for ${project ?? "this app"} does not exist any more: alerts go to General until WATCHTOWER_TOPIC_ID is fixed`);
     } catch {
     }
   }
+  const toldNoTopic = /* @__PURE__ */ new Set();
+  const noTopicLine = (project) => `\u2139\uFE0F ${esc(project)} has no Telegram topic yet: run <code>npx watchtower-topic create ${esc(project)}</code> and save the id as WATCHTOWER_TOPIC_ID.`;
   async function deliver(html, o = {}) {
     const t = token();
     const c = chat();
@@ -529,6 +514,13 @@ ${note}${q.html.slice(cut1)}`, where);
     const first = Date.now();
     const project = o.project ?? app();
     const thread = await Promise.race([topicOf(project), new Promise((done) => setTimeout(() => done(void 0), 3e3))]);
+    if (!thread && /^-100/.test(String(chat())) && !noTopicsHere() && !toldNoTopic.has(project) && (options.topicFor || project === app())) {
+      toldNoTopic.add(project);
+      const cut1 = html.indexOf("\n");
+      html = cut1 < 0 ? `${html}
+${noTopicLine(project)}` : `${html.slice(0, cut1)}
+${noTopicLine(project)}${html.slice(cut1)}`;
+    }
     const where = { thread, project, markup: o.markup };
     const r = await deliver(html, where);
     if (r.ok) {
@@ -859,12 +851,17 @@ ${note}${q.html.slice(cut1)}`, where);
     return work;
   }
   let registered = false;
+  let warnedUnnamed = false;
   async function register2(o = {}) {
     try {
       const base = options.monitorUrl ?? env("WATCHTOWER_MONITOR_URL");
       const name = app();
       const vercelEnv = env("VERCEL_ENV");
-      if (!base || name === "local" || registered && !o.url || vercelEnv && vercelEnv !== "production") return false;
+      if (base && !named() && !warnedUnnamed) {
+        warnedUnnamed = true;
+        console.warn("[watchtower] WATCHTOWER_APP is not set, so this app is not registered with the monitor. Set it to the app's name, for example Passa.");
+      }
+      if (!base || !named() || registered && !o.url || vercelEnv && vercelEnv !== "production") return false;
       const host = env("VERCEL_PROJECT_PRODUCTION_URL");
       const url = o.url ?? options.healthUrl ?? env("WATCHTOWER_HEALTH_URL") ?? (host ? `https://${host}/api/health` : void 0);
       if (!url) return false;
@@ -872,7 +869,7 @@ ${note}${q.html.slice(cut1)}`, where);
       const res = await send(`${base.replace(/\/$/, "")}/register`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-watchtower-key": options.monitorKey ?? env("WATCHTOWER_MONITOR_KEY") ?? "" },
-        body: JSON.stringify({ app: name, url, notify: options.notifyUrl ?? env("WATCHTOWER_NOTIFY_URL") ?? (host ? `https://${host}/api/watchtower/notify` : void 0) }),
+        body: JSON.stringify({ app: name, url, topic: fixedTopic(), notify: options.notifyUrl ?? env("WATCHTOWER_NOTIFY_URL") ?? (host ? `https://${host}/api/watchtower/notify` : void 0) }),
         signal: AbortSignal.timeout(4e3)
       });
       return !(res && res.ok === false);

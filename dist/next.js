@@ -7,7 +7,7 @@ import {
   onRequestError,
   timedHandler,
   watchConsole
-} from "./chunk-A24G7QNJ.js";
+} from "./chunk-QU7VPCZE.js";
 export {
   handleErrorReportTest as GET,
   handleBrowserErrorReport as POST,

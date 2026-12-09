@@ -377,14 +377,40 @@ what waits (a Vercel server forgets everything between requests), so such an app
 ### 3. One topic per app
 
 Make the Telegram chat a **group with topics** (group settings, Topics on), make the bot an admin with the right to **manage topics**, and point
-`TELEGRAM_CHAT_ID` at the group. The first time an app speaks, the monitor makes a topic named after it (**Passa**, **Sellyard**) and remembers
-it; from then on that app's alerts, and everything the monitor says about it (down, back, jobs, providers, digests) go there and nowhere else.
-The app's name is already the first word of every alert (set `app: "Passa"` if you do not want the web address there). The monitor's own
-messages ("Watchtower is alive", the weekly overview) stay in the main chat.
+`TELEGRAM_CHAT_ID` at the group. Each app has **one fixed topic**, set in the app's own settings. Nothing makes topics while apps run.
 
-- To pin an app to a topic by hand: `topicId` or `TELEGRAM_TOPIC_ID`.
-- A group without topics, a bot that may not make them, or a topic that somebody deleted: the alert goes to the main chat instead, and the
-  monitor tries again an hour later. An alert is never lost for that.
+Each app sets two variables (in `.env.local` and in Vercel, Production):
+
+```
+WATCHTOWER_APP=Passa            the app's name, the first word of every alert
+WATCHTOWER_TOPIC_ID=1234        the id of its topic in the group
+```
+
+The name is never taken from the deployment's address, host or `VERCEL_URL` (those change with every deploy). Without `WATCHTOWER_APP` the
+name is "Unnamed app", the app does not register with the monitor, and a warning is logged.
+
+**Get the id, once per app:**
+
+```bash
+npx watchtower-topic create Passa
+```
+
+The topic is named after the app (**Passa**), never its web address: a name that looks like an address is refused. It reads `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (from the environment or `.env.local`), makes the topic, and prints the id to save. It refuses
+to run when `WATCHTOWER_TOPIC_ID` is already set. Run it once per app, never again.
+
+**Clean up duplicates** (it asks before deleting, never touches General or the topic in `WATCHTOWER_TOPIC_ID`):
+
+```bash
+npx watchtower-topic delete 12 13 14
+```
+
+Telegram's bot API cannot list a group's topics, so you give it the ids (a topic's id is the number in its link, `t.me/c/<group>/<id>`).
+
+- The app tells the monitor its topic when it registers, so what the monitor says about it (down, back, jobs, providers, digests) goes to the same
+  topic. For an app that does not register, give the monitor `topics: { Passa: 1234 }`.
+- **No `WATCHTOWER_TOPIC_ID`:** the alert goes to the group's General topic, with the app name first, and the first message after each start says
+  that the topic is not set up yet. `WATCHTOWER_TOPIC_ID=none` is for a chat without topics: nothing is said.
+- A deleted topic, or a chat without topics: the alert still goes to the main chat, and a line in the logs says the id is wrong.
 
 ### 4. The morning digest, 08:00
 

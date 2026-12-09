@@ -435,7 +435,7 @@ test("watchConsole registers the app, and only production, never a preview or a 
   console.error = realError;
   await settle();
   assert.deepEqual(Object.keys(m.state().registered), ["shop.example.com"]);
-  assert.equal(await make({ app: "local" }).register(), false, "a computer is not an app");
+  assert.equal(await make({}).register(), false, "an app with no WATCHTOWER_APP name is not registered, and the address is never used as its name");
   process.env.VERCEL_ENV = "preview";
   assert.equal(await make({ app: "shop-git-branch.vercel.app" }).register(), false, "a preview is not an app");
   delete process.env.VERCEL_ENV;

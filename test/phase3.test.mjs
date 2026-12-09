@@ -29,7 +29,8 @@ function lone(options = {}) {
 // The whole thing, in one process: a Telegram group with topics, a monitor with a store, and apps that talk to the monitor.
 function world({ topics = true } = {}) {
   const calls = [];
-  const made = {};
+  const made = { Passa: 101, Sellyard: 102 }; // each app's fixed topic id (its WATCHTOWER_TOPIC_ID)
+  const created = [];
   const gone = new Set();
   const box = [];
   const mem = { state: undefined };
@@ -46,21 +47,20 @@ function world({ topics = true } = {}) {
       const method = u.split("/").pop();
       const body = JSON.parse(init.body);
       if (method === "createForumTopic") {
-        if (!topics) return new Response(JSON.stringify({ ok: false }), { status: 400 });
-        made[body.name] ??= 100 + Object.keys(made).length;
-        return new Response(JSON.stringify({ ok: true, result: { message_thread_id: made[body.name] } }));
+        created.push(body.name); // nothing should ever make a topic while running
+        return new Response(JSON.stringify({ ok: true, result: { message_thread_id: 999 } }));
       }
-      if (method === "sendMessage" && body.message_thread_id && gone.has(body.message_thread_id)) return new Response(JSON.stringify({ ok: false }), { status: 400 });
+      if (method === "sendMessage" && body.message_thread_id && (!topics || gone.has(body.message_thread_id))) return new Response(JSON.stringify({ ok: false }), { status: 400 });
       calls.push({ method, ...body });
       return new Response(JSON.stringify({ ok: true }));
     }
     if (u.startsWith("https://monitor.test/")) return monitor.handle(new Request(u, init));
     throw new Error("no such address");
   };
-  monitor = createMonitor({ token: "t", chatId: "-100", key: "k", fetch, now: () => clock.t, store, digestHour: 8, timeZone: "Africa/Accra" });
-  const app = (name) => createWatchtower({ app: name, token: "t", chatId: "-100", monitorUrl: "https://monitor.test/api/watchtower", monitorKey: "k", fetch, now: () => clock.t, timeZone: "Africa/Accra", retryMs: [15] });
+  monitor = createMonitor({ token: "t", chatId: "-100", key: "k", fetch, now: () => clock.t, store, topics: made, digestHour: 8, timeZone: "Africa/Accra" });
+  const app = (name, o = {}) => createWatchtower({ app: name, topicId: made[name], token: "t", chatId: "-100", monitorUrl: "https://monitor.test/api/watchtower", monitorKey: "k", fetch, now: () => clock.t, timeZone: "Africa/Accra", retryMs: [15], ...o });
   const messages = () => calls.filter((c) => c.method === "sendMessage");
-  return { calls, messages, made, gone, monitor, app, clock, mem, box };
+  return { calls, messages, made, created, gone, monitor, app, clock, mem, box };
 }
 
 const ama = { Name: "Ama Mensah", Phone: "+233241234567", Account: "ama" };
@@ -174,7 +174,7 @@ test("2. quiet hours: the times can be changed or turned off, and without a moni
 
 // ---- 3. one topic per app ------------------------------------------------------------------------------------------------------------
 
-test("3. topics: each app gets its own topic in the group, made the first time, and its name is the first word of every alert", async () => {
+test("3. topics: each app posts in its own fixed topic, and its name is the first word of every alert", async () => {
   const back = quiet();
   const w = world();
   const passa = w.app("Passa");
@@ -188,11 +188,13 @@ test("3. topics: each app gets its own topic in the group, made the first time, 
   const of = (text) => m.find((x) => x.text.includes(text));
   assert.notEqual(of("Passa cart").message_thread_id, of("Sellyard cart").message_thread_id, "not mixed");
   assert.equal(of("Passa cart").message_thread_id, of("Passa other").message_thread_id, "the same topic every time");
-  assert.deepEqual(Object.keys(w.made).sort(), ["Passa", "Sellyard"], "one topic each, named after the app");
+  assert.deepEqual(w.created, [], "no topic was made while running");
+  assert.equal(of("Passa cart").message_thread_id, 101);
+  assert.equal(of("Sellyard cart").message_thread_id, 102);
   assert.match(first(of("Passa cart").text), /^<b>Passa<\/b> · /);
   assert.match(first(of("Sellyard cart").text), /^<b>Sellyard<\/b> · /);
   // What the monitor says about an app goes to that app's topic too.
-  w.monitor.state().registered.Passa = { url: "https://passa.test/api/health", at: 0 };
+  w.monitor.state().registered.Passa = { url: "https://passa.test/api/health", at: 0, topic: 101 };
   await w.monitor.watch.announce({ project: "Passa", severity: "urgent", status: "🔴 DOWN", label: "APP DOWN", means: "x", how: [] });
   assert.equal(w.messages().at(-1).message_thread_id, w.made.Passa);
   back();
@@ -210,12 +212,51 @@ test("3. topics: a group without topics, or a topic that was deleted, still gets
   const passa = b.app("Passa");
   passa.reportError("POST /api/cart", new Error("first"));
   await settle(120);
-  b.gone.add(b.made.Passa); // somebody deleted the topic
+  b.gone.add(101); // somebody deleted the topic
   passa.reportError("GET /api/other", new Error("second"));
   await settle(150);
   const last = b.messages().at(-1);
   assert.match(last.text, /second/);
   assert.equal(last.message_thread_id, undefined, "it went to the main chat, not nowhere");
+  back();
+});
+
+test("3. topics: with no topic id the alert goes to General with the app name first, and says once that the topic is not set up", async () => {
+  const back = quiet();
+  const w = world();
+  const bare = w.app("Passa", { topicId: undefined });
+  bare.reportError("POST /api/cart", new Error("one"));
+  await settle(60);
+  bare.reportError("GET /api/other", new Error("two"));
+  await settle(60);
+  const m = w.messages();
+  assert.equal(m.length, 2);
+  assert.ok(m.every((x) => x.message_thread_id === undefined), "General");
+  assert.match(m[0].text, /^<b>Passa<\/b> · /);
+  assert.match(m[0].text, /no Telegram topic yet/);
+  assert.match(m[0].text, /watchtower-topic create Passa/);
+  assert.doesNotMatch(m[1].text, /no Telegram topic yet/, "said once");
+  assert.deepEqual(w.created, []);
+  back();
+});
+
+test("3. topics: the app's name never comes from the deployment's address", async () => {
+  const back = quiet();
+  const keep = { ...process.env };
+  process.env.VERCEL_URL = "passa-abc123-team.vercel.app";
+  process.env.VERCEL_PROJECT_PRODUCTION_URL = "joinpassa.vercel.app";
+  delete process.env.WATCHTOWER_APP;
+  const { w, sent } = lone({ app: undefined });
+  w.reportError("POST /api/cart", new Error("x"));
+  await settle();
+  assert.doesNotMatch(sent[0].text, /vercel\.app/);
+  assert.match(sent[0].text, /^<b>Unnamed app<\/b> · /);
+  process.env.WATCHTOWER_APP = "Passa";
+  const b = lone({ app: undefined });
+  b.w.reportError("POST /api/cart", new Error("y"));
+  await settle();
+  assert.match(b.sent[0].text, /^<b>Passa<\/b> · /);
+  for (const k of ["VERCEL_URL", "VERCEL_PROJECT_PRODUCTION_URL", "WATCHTOWER_APP"]) { if (keep[k] === undefined) delete process.env[k]; else process.env[k] = keep[k]; }
   back();
 });
 
@@ -300,12 +341,11 @@ test("4. morning digest: what the monitor saw at night (an app back up) waits fo
   const fetch = async (u, init) => {
     if (String(u) === url) return up ? new Response("{}") : new Response("no", { status: 503 });
     const body = JSON.parse(init.body);
-    if (String(u).endsWith("createForumTopic")) return new Response(JSON.stringify({ ok: true, result: { message_thread_id: 9 } }));
     calls.push(body);
     return new Response("{}");
   };
   let t = at(7, 23, 0);
-  const m = createMonitor({ token: "t", chatId: "-100", key: "k", fetch, now: () => t, digestHour: 8, timeZone: "Africa/Accra", apps: [{ name: "Passa", url }] });
+  const m = createMonitor({ token: "t", chatId: "-100", key: "k", fetch, now: () => t, digestHour: 8, timeZone: "Africa/Accra", apps: [{ name: "Passa", url }], topics: { Passa: 9 } });
   m.state().digestDay = "2026-12-07"; // yesterday's digest has been sent
   await m.tick();
   t += 5 * 60_000;
@@ -423,11 +463,10 @@ test("5. weekly: on Monday, per app, the top five problems, how many people, how
 
 // ---- several servers at once (what happened on the first deploy: five topics and five "new app" messages) -------------------------------------
 
-test("3. topics: five servers asking for the same app's topic at the same moment make one topic and announce the app once", async () => {
+test("3. topics: two deploys and five servers starting at once, all post into the same topic, no topic is made, and the app is announced once", async () => {
   const back = quiet();
   const created = [];
   const sent = [];
-  const kv = new Map();
   const claims = new Map();
   let doc;
   const store = {
@@ -435,27 +474,40 @@ test("3. topics: five servers asking for the same app's topic at the same moment
     save: async (s) => { await settle(5); doc = structuredClone(s); },
     shared: {
       claim: async (key, ttl) => { const t = Date.now(); if ((claims.get(key) ?? 0) > t) return false; claims.set(key, t + ttl); return true; },
-      get: async (key) => kv.get(key),
-      set: async (key, value) => { value === undefined ? kv.delete(key) : kv.set(key, value); },
+      get: async () => undefined,
+      set: async () => {},
     },
   };
   const fetch = async (u, init) => {
     const body = JSON.parse(init.body);
-    if (String(u).endsWith("createForumTopic")) { await settle(30); created.push(body.name); return new Response(JSON.stringify({ ok: true, result: { message_thread_id: 100 + created.length } })); }
+    if (String(u).endsWith("createForumTopic")) { created.push(body.name); return new Response(JSON.stringify({ ok: true, result: { message_thread_id: 999 } })); }
     sent.push(body);
     return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }));
   };
-  // five separate servers, each with its own memory, sharing only the store
   const servers = Array.from({ length: 5 }, () => createMonitor({ token: "t", chatId: "-100", key: "k", fetch, store, timeZone: "Africa/Accra", digestHour: 99 }));
   const post = (m, path, body) => m.handle(new Request(`https://monitor.test/api/watchtower/${path}`, { method: "POST", headers: { "x-watchtower-key": "k", "content-type": "application/json" }, body: JSON.stringify(body) }));
-  const answers = await Promise.all(servers.flatMap((m) => [
-    post(m, "register", { app: "Passa", url: "https://passa.test/api/health" }),
-    post(m, "topic", { app: "Passa" }).then((r) => r.json()),
-  ]));
-  const threads = answers.filter((a) => a && typeof a === "object" && "thread" in a).map((a) => a.thread);
-  assert.deepEqual(created, ["Passa"], "one topic was made");
-  assert.equal(new Set(threads.filter(Boolean)).size, 1, "everyone was given the same one");
+  await Promise.all(servers.map((m) => post(m, "register", { app: "Passa", url: "https://passa.test/api/health", topic: 101 })));
+  assert.deepEqual(created, [], "no topic was made");
   assert.equal(sent.filter((m) => /NEW APP/.test(m.text)).length, 1, "the new app was announced once");
   assert.ok(sent.filter((m) => /NEW APP/.test(m.text)).every((m) => m.message_thread_id === 101));
+
+  // Two deploys of the same app: different deployment addresses, same settings. Both post into topic 101.
+  const posts = [];
+  const f2 = async (u, init) => { const b = JSON.parse(init.body); if (!String(u).endsWith("createForumTopic")) posts.push(b); else created.push(b.name); return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } })); };
+  const keep = { ...process.env };
+  process.env.WATCHTOWER_APP = "Passa";
+  process.env.WATCHTOWER_TOPIC_ID = "101";
+  for (const deployment of ["passa-aaa111-team.vercel.app", "passa-bbb222-team.vercel.app"]) {
+    process.env.VERCEL_URL = deployment;
+    const deploy = createWatchtower({ token: "t", chatId: "-100", fetch: f2, retryMs: [15] });
+    deploy.reportError("POST /api/cart", new Error(`from ${deployment}`));
+    await settle(60);
+  }
+  for (const k of ["VERCEL_URL", "WATCHTOWER_APP", "WATCHTOWER_TOPIC_ID"]) { if (keep[k] === undefined) delete process.env[k]; else process.env[k] = keep[k]; }
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts.map((p) => p.message_thread_id), [101, 101], "both deploys: the same topic");
+  assert.ok(posts.every((p) => /^<b>Passa<\/b> · /.test(p.text)), "named Passa, not the deployment address");
+  assert.deepEqual(created, [], "still no topic made");
+  console.log("\nTWO DEPLOYS: " + posts.map((p, i) => `deploy ${i + 1}: topic ${p.message_thread_id}, first word "${p.text.match(/^<b>(.*?)<\/b>/)[1]}"`).join(" | "));
   back();
 });

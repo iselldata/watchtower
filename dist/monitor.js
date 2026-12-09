@@ -5,7 +5,7 @@ import {
   formatDuration,
   parseDuration,
   reach
-} from "./chunk-A24G7QNJ.js";
+} from "./chunk-QU7VPCZE.js";
 
 // src/monitor.ts
 import { createServer } from "http";
@@ -39,13 +39,9 @@ function createMonitor(options = {}) {
     ...options,
     // The monitor writes what it says itself (down, jobs, providers) straight into its own state, and finds each app's topic itself.
     recorder: (e) => ingest(e),
-    topicFor: (name) => topicFor(name),
-    topicGone: (name, id) => {
-      if (state.topics?.[name] === id) delete state.topics[name];
-      void options.store?.shared?.set(`topic:${name}`, void 0);
-    }
+    topicFor: (name) => topicFor(name)
   });
-  const empty = () => ({ apps: {}, jobs: {}, providers: {}, registered: {}, queue: [], days: {}, followups: {}, seenp: {}, mutes: {}, drafts: {}, alerts: {}, topics: {} });
+  const empty = () => ({ apps: {}, jobs: {}, providers: {}, registered: {}, queue: [], days: {}, followups: {}, seenp: {}, mutes: {}, drafts: {}, alerts: {} });
   let state = empty();
   const seed = () => {
     for (const [name, job] of Object.entries(options.jobs ?? {})) {
@@ -227,46 +223,10 @@ function createMonitor(options = {}) {
     }
   };
   const announced = /* @__PURE__ */ new Set();
-  const making = /* @__PURE__ */ new Map();
-  const topicKey = (name) => `topic:${name}`;
-  function topicFor(name) {
-    if (!name || name === "Watchtower" || !token() || !chat()) return Promise.resolve(void 0);
-    const have = state.topics?.[name];
-    if (have) return Promise.resolve(have);
-    if (state.topicsOff && now() < state.topicsOff) return Promise.resolve(void 0);
-    let work = making.get(name);
-    if (!work) {
-      work = makeTopic(name).finally(() => making.delete(name));
-      making.set(name, work);
-    }
-    return work;
-  }
-  async function makeTopic(name) {
-    const shared = options.store?.shared;
-    if (shared) {
-      const stored = Number(await shared.get(topicKey(name)));
-      if (Number.isInteger(stored) && stored > 1) return (state.topics ??= {})[name] = stored;
-      if (!await shared.claim(`${topicKey(name)}:making`, 3e4)) {
-        for (let i = 0; i < 20; i++) {
-          await new Promise((done) => setTimeout(done, 300));
-          const got = Number(await shared.get(topicKey(name)));
-          if (Number.isInteger(got) && got > 1) return (state.topics ??= {})[name] = got;
-        }
-        return void 0;
-      }
-    }
-    const made = await tg("createForumTopic", { chat_id: chat(), name: name.slice(0, 128) });
-    const id = Number(made?.result?.message_thread_id);
-    if (made?.ok && Number.isInteger(id)) {
-      (state.topics ??= {})[name] = id;
-      state.topicsOff = void 0;
-      await shared?.set(topicKey(name), String(id));
-      return id;
-    }
-    state.topicsOff = now() + 36e5;
-    console.warn(`[monitor] could not make a topic for ${name}: is the chat a group with topics, and may the bot manage them?`);
-    return void 0;
-  }
+  const topicFor = (name) => {
+    const id = state.registered[name]?.topic ?? options.topics?.[name];
+    return Number.isInteger(id) && id > 1 ? id : void 0;
+  };
   const allowedUsers = () => (options.allowedUsers ?? (process.env.WATCHTOWER_ALLOWED_USERS ?? "").split(",")).map((x) => String(x).trim()).filter(Boolean);
   const mine = (chatId, userId) => !!chat() && String(chatId) === String(chat()) && (!allowedUsers().length || allowedUsers().includes(String(userId)));
   const ago = (ms) => formatDuration(now() - ms);
@@ -423,7 +383,7 @@ ${peopleWord(items.length)} affected, but nobody has a phone number, so there is
     await load();
     await drainInbox();
     if (/^\/followups(@\w+)?(\s|$)/i.test(text)) {
-      const here = thread ? Object.entries(state.topics).find(([, id]) => id === thread)?.[0] : void 0;
+      const here = thread ? Object.keys(state.registered).find((n) => topicFor(n) === thread) ?? Object.keys(options.topics ?? {}).find((n) => topicFor(n) === thread) : void 0;
       const apps = here ? [here] : [...new Set(openItems().map((i) => i.app))].sort();
       if (!apps.length) await reply("\u{1F4CB} No open follow-ups. Everyone is looked after.");
       for (const app of apps) {
@@ -771,11 +731,12 @@ ${url ? "Everyone on the list has already been told." : `${esc(d.app)} has not r
         const name = clean(b.app);
         const address = clean(b.url, 300);
         const notify = clean(b.notify, 300);
+        const topic = Number(b.topic);
         if (!name || !/^https:\/\/([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(address)) return new Response(null, { status: 400 });
         await load();
         const known = state.registered[name]?.url === address || (options.apps ?? []).some((a) => a.name === name);
         if (!known && Object.keys(state.registered).length >= 200) return new Response(null, { status: 429 });
-        state.registered[name] = { url: address, at: now(), .../^https:\/\/([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(notify) ? { notify } : {} };
+        state.registered[name] = { url: address, at: now(), .../^https:\/\/([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(notify) ? { notify } : {}, ...Number.isInteger(topic) && topic > 1 ? { topic } : {} };
         const first = !known && !(options.ignore ?? []).includes(name) && (options.store?.shared ? await options.store.shared.claim(`new-app:${name}`, 14 * 864e5) : !announced.has(name));
         announced.add(name);
         if (first) {
@@ -813,19 +774,6 @@ ${url ? "Everyone on the list has already been told." : `${esc(d.app)} has not r
           await save();
         }
         return new Response(null, { status: 204 });
-      }
-      if (/\/topic$/.test(url.pathname)) {
-        const b = JSON.parse(await request.text());
-        const name = clean(b.app);
-        if (!name) return new Response(null, { status: 400 });
-        await load();
-        if (b.bad !== void 0 && (state.topics[name] === Number(b.bad) || Number(await options.store?.shared?.get(topicKey(name))) === Number(b.bad))) {
-          delete state.topics[name];
-          await options.store?.shared?.set(topicKey(name), void 0);
-        }
-        const thread = await topicFor(name);
-        await save();
-        return new Response(JSON.stringify({ thread: thread ?? null }), { status: 200, headers: { "content-type": "application/json" } });
       }
       if (/\/followup$/.test(url.pathname)) {
         const b = JSON.parse(await request.text());

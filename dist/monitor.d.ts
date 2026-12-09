@@ -32,6 +32,7 @@ interface MonitorOptions extends WatchtowerOptions {
     statePath?: string;
     store?: MonitorStore;
     digestHour?: number;
+    topics?: Record<string, number>;
     allowedUsers?: (string | number)[];
     now?: () => number;
 }
@@ -94,6 +95,7 @@ type State = {
         url: string;
         at: number;
         notify?: string;
+        topic?: number;
     }>;
     queue: {
         html: string;
@@ -115,8 +117,6 @@ type State = {
         people: WatchWho[];
         at: number;
     }>;
-    topics: Record<string, number>;
-    topicsOff?: number;
 };
 declare function createMonitor(options?: MonitorOptions): {
     tick: () => Promise<void>;

@@ -4,7 +4,7 @@ import { defineConfig } from "tsup";
 // code and Next has to be told so.
 export default defineConfig([
   {
-    entry: ["src/index.ts", "src/next.ts", "src/monitor.ts"],
+    entry: ["src/index.ts", "src/next.ts", "src/monitor.ts", "src/topic.ts"],
     format: ["esm"],
     dts: true,
     clean: false,

@@ -18,9 +18,10 @@ function quiet() {
 function world({ canNotify = true, allowedUsers } = {}) {
   const calls = [];
   const sentToCustomers = [];
-  const made = {};
+  const made = { Passa: 101 }; // the topic id saved as WATCHTOWER_TOPIC_ID for Passa
+  const created = [];
   const box = [];
-  const mem = { state: { registered: { Passa: { url: "https://passa.test/api/health", at: 0, notify: "https://passa.test/api/watchtower/notify" } } } };
+  const mem = { state: { registered: { Passa: { url: "https://passa.test/api/health", topic: 101, at: 0, notify: "https://passa.test/api/watchtower/notify" } } } };
   const clock = { t: at(7, 14) };
   const store = {
     load: () => (mem.state ? structuredClone(mem.state) : undefined),
@@ -36,8 +37,8 @@ function world({ canNotify = true, allowedUsers } = {}) {
       const method = u.split("/").pop();
       const body = JSON.parse(init.body);
       if (method === "createForumTopic") {
-        made[body.name] ??= 100 + Object.keys(made).length;
-        return new Response(JSON.stringify({ ok: true, result: { message_thread_id: made[body.name] } }));
+        created.push(body.name); // never expected
+        return new Response(JSON.stringify({ ok: true, result: { message_thread_id: 999 } }));
       }
       calls.push({ method, ...body });
       return new Response(JSON.stringify({ ok: true, result: { message_id: nextMessage++ } }));
@@ -49,9 +50,9 @@ function world({ canNotify = true, allowedUsers } = {}) {
     }
     throw new Error("no such address");
   };
-  monitor = createMonitor({ token: "t", chatId: "-100", key: "k", fetch, now: () => clock.t, store, digestHour: 8, timeZone: "Africa/Accra", allowedUsers });
+  monitor = createMonitor({ token: "t", chatId: "-100", key: "k", fetch, now: () => clock.t, store, topics: made, digestHour: 8, timeZone: "Africa/Accra", allowedUsers });
   const app = (name) => {
-    const w = createWatchtower({ app: name, token: "t", chatId: "-100", monitorUrl: "https://monitor.test/api/watchtower", monitorKey: "k", fetch, now: () => clock.t, timeZone: "Africa/Accra", retryMs: [15] });
+    const w = createWatchtower({ app: name, topicId: made[name], token: "t", chatId: "-100", monitorUrl: "https://monitor.test/api/watchtower", monitorKey: "k", fetch, now: () => clock.t, timeZone: "Africa/Accra", retryMs: [15] });
     // Passa's own route, app/api/watchtower/notify/route.ts: it sends with its own WhatsApp or SMS account.
     w.__notify = w.notifyHandler(async ({ who, text, channel }) => {
       if (who.Phone === "+233000000000") throw new Error("number not reachable");
@@ -66,7 +67,7 @@ function world({ canNotify = true, allowedUsers } = {}) {
   const say = (text, o = {}) => tg({ message: { message_id: nextMessage++, text, from: { id: o.from ?? 5 }, chat: { id: o.chat ?? "-100" }, message_thread_id: o.thread, reply_to_message: o.replyTo ? { message_id: o.replyTo } : undefined } });
   const toasts = () => calls.filter((c) => c.method === "answerCallbackQuery" && c.text).map((c) => c.text);
   const buttons = (m) => (m.reply_markup?.inline_keyboard ?? []).flat();
-  return { calls, messages, sentToCustomers, made, monitor, app, clock, mem, tap, say, toasts, buttons };
+  return { calls, messages, sentToCustomers, made, created, monitor, app, clock, mem, tap, say, toasts, buttons };
 }
 
 const ama = { Name: "Ama Test", Phone: "+233241234567", WhatsApp: "+233241234567", Account: "ama-test", Open: "https://passa.test/admin/users/ama-test" };

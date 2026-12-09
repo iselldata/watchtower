@@ -33,9 +33,9 @@ export interface MonitorStore {
   // Where what the apps report is put first, one entry at a time, so two reports at once never overwrite each other. The next check reads
   // them all (take must hand each entry to one caller only). Without it, a report is applied to the whole state and saved at once.
   inbox?: { add(item: unknown): void | Promise<void>; take(): unknown[] | Promise<unknown[]> };
-  // Things that must happen once even when several servers start at the same moment (making an app's topic, announcing a new app).
+  // Things that must happen once even when several servers start at the same moment (announcing a new app).
   // `claim` is atomic: it answers true to exactly one caller until `ttlMs` has passed. `get` and `set` keep one small value for a key.
-  // Without it two servers can each make a topic for the same app, so give it one wherever more than one server can run.
+  // Without it two servers can each announce the same new app, so give it one wherever more than one server can run.
   shared?: { claim(key: string, ttlMs: number): boolean | Promise<boolean>; get(key: string): string | undefined | Promise<string | undefined>; set(key: string, value: string | undefined): void | Promise<void> };
 }
 
@@ -59,6 +59,8 @@ export interface MonitorOptions extends WatchtowerOptions {
   store?: MonitorStore;
   // The hour (in timeZone) after which the daily line is sent. Default 8.
   digestHour?: number;
+  // Each app's Telegram topic id, for an app that does not register (apps that do tell the monitor their own WATCHTOWER_TOPIC_ID).
+  topics?: Record<string, number>;
   // Telegram user ids allowed to press the bot's buttons and use /followups, on top of the chat check. Default: WATCHTOWER_ALLOWED_USERS, else
   // anybody in the configured chat. Nobody outside that chat is ever answered.
   allowedUsers?: (string | number)[];
@@ -82,7 +84,7 @@ type State = {
   providers: Record<string, ProviderState>;
   digestDay?: string;
   weekDay?: string;
-  registered: Record<string, { url: string; at: number; notify?: string }>;
+  registered: Record<string, { url: string; at: number; notify?: string; topic?: number }>;
   queue: { html: string; first: number; failures: number; thread?: number; project?: string; markup?: unknown }[];
   days: Record<string, Record<string, Record<string, Bucket>>>;
   followups: Record<string, Item>;
@@ -90,8 +92,6 @@ type State = {
   mutes: Record<string, Record<string, number>>;
   drafts: Record<string, Draft>;
   alerts: Record<string, { app: string; pk: string; ids: string[]; people: WatchWho[]; at: number }>;
-  topics: Record<string, number>;
-  topicsOff?: number;
 };
 const RANK: Record<Severity, number> = { urgent: 0, problem: 1, note: 2 };
 const ICON: Record<Severity, string> = { urgent: "🚨", problem: "⚠️", note: "📝" };
@@ -126,13 +126,9 @@ export function createMonitor(options: MonitorOptions = {}) {
     // The monitor writes what it says itself (down, jobs, providers) straight into its own state, and finds each app's topic itself.
     recorder: (e) => ingest(e),
     topicFor: (name) => topicFor(name),
-    topicGone: (name, id) => {
-      if (state.topics?.[name] === id) delete state.topics[name];
-      void options.store?.shared?.set(`topic:${name}`, undefined);
-    },
   });
 
-  const empty = (): State => ({ apps: {}, jobs: {}, providers: {}, registered: {}, queue: [], days: {}, followups: {}, seenp: {}, mutes: {}, drafts: {}, alerts: {}, topics: {} });
+  const empty = (): State => ({ apps: {}, jobs: {}, providers: {}, registered: {}, queue: [], days: {}, followups: {}, seenp: {}, mutes: {}, drafts: {}, alerts: {} });
   let state = empty();
 
   // Jobs named in the options are expected from the start, so one that never checks in is noticed too.
@@ -339,51 +335,14 @@ export function createMonitor(options: MonitorOptions = {}) {
     }
   };
 
-  // One topic per app, named after it, made the first time the app is heard from. A chat without topics keeps everything in one place;
-  // that is looked at again an hour later, so turning topics on in the group is enough.
-  // Several servers can ask at the same moment (an app starting on many of them at once), so only one may make it: the others wait for it.
   const announced = new Set<string>();
-  const making = new Map<string, Promise<number | undefined>>();
-  const topicKey = (name: string) => `topic:${name}`;
-  function topicFor(name: string): Promise<number | undefined> {
-    if (!name || name === "Watchtower" || !token() || !chat()) return Promise.resolve(undefined);
-    const have = state.topics?.[name];
-    if (have) return Promise.resolve(have);
-    if (state.topicsOff && now() < state.topicsOff) return Promise.resolve(undefined);
-    let work = making.get(name);
-    if (!work) {
-      work = makeTopic(name).finally(() => making.delete(name));
-      making.set(name, work);
-    }
-    return work;
-  }
-  async function makeTopic(name: string): Promise<number | undefined> {
-    const shared = options.store?.shared;
-    if (shared) {
-      const stored = Number(await shared.get(topicKey(name)));
-      if (Number.isInteger(stored) && stored > 1) return ((state.topics ??= {})[name] = stored);
-      if (!(await shared.claim(`${topicKey(name)}:making`, 30_000))) {
-        // Another server is making it: wait for it, and use its topic.
-        for (let i = 0; i < 20; i++) {
-          await new Promise((done) => setTimeout(done, 300));
-          const got = Number(await shared.get(topicKey(name)));
-          if (Number.isInteger(got) && got > 1) return ((state.topics ??= {})[name] = got);
-        }
-        return undefined; // this alert goes to the main chat; the next one finds the topic
-      }
-    }
-    const made = await tg("createForumTopic", { chat_id: chat(), name: name.slice(0, 128) });
-    const id = Number(made?.result?.message_thread_id);
-    if (made?.ok && Number.isInteger(id)) {
-      (state.topics ??= {})[name] = id;
-      state.topicsOff = undefined;
-      await shared?.set(topicKey(name), String(id));
-      return id;
-    }
-    state.topicsOff = now() + 3_600_000;
-    console.warn(`[monitor] could not make a topic for ${name}: is the chat a group with topics, and may the bot manage them?`);
-    return undefined;
-  }
+
+  // Where each app's topic is. Never made here: the app's own setting (WATCHTOWER_TOPIC_ID) says, and it tells the monitor when it registers.
+  // `topics` in the options covers an app that does not register. No topic means the group's General topic.
+  const topicFor = (name: string): number | undefined => {
+    const id = state.registered[name]?.topic ?? options.topics?.[name];
+    return Number.isInteger(id) && (id as number) > 1 ? id : undefined;
+  };
 
   // ---- the bot: buttons under alerts, /followups, and the "it is fixed" message --------------------------------------------------
 
@@ -558,7 +517,7 @@ export function createMonitor(options: MonitorOptions = {}) {
     await load();
     await drainInbox();
     if (/^\/followups(@\w+)?(\s|$)/i.test(text)) {
-      const here = thread ? Object.entries(state.topics).find(([, id]) => id === thread)?.[0] : undefined;
+      const here = thread ? Object.keys(state.registered).find((n) => topicFor(n) === thread) ?? Object.keys(options.topics ?? {}).find((n) => topicFor(n) === thread) : undefined;
       const apps = here ? [here] : [...new Set(openItems().map((i) => i.app))].sort();
       if (!apps.length) await reply("📋 No open follow-ups. Everyone is looked after.");
       for (const app of apps) {
@@ -931,11 +890,12 @@ export function createMonitor(options: MonitorOptions = {}) {
         const name = clean(b.app);
         const address = clean(b.url, 300);
         const notify = clean(b.notify, 300);
+        const topic = Number(b.topic);
         if (!name || !/^https:\/\/([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(address)) return new Response(null, { status: 400 });
         await load();
         const known = state.registered[name]?.url === address || (options.apps ?? []).some((a) => a.name === name);
         if (!known && Object.keys(state.registered).length >= 200) return new Response(null, { status: 429 });
-        state.registered[name] = { url: address, at: now(), ...(/^https:\/\/([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(notify) ? { notify } : {}) };
+        state.registered[name] = { url: address, at: now(), ...(/^https:\/\/([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(notify) ? { notify } : {}), ...(Number.isInteger(topic) && topic > 1 ? { topic } : {}) };
         // Told once, even when the app starts on many servers at the same moment and each of them registers.
         const first = !known && !(options.ignore ?? []).includes(name) && (options.store?.shared ? await options.store.shared.claim(`new-app:${name}`, 14 * 86_400_000) : !announced.has(name));
         announced.add(name);
@@ -976,20 +936,6 @@ export function createMonitor(options: MonitorOptions = {}) {
           await save();
         }
         return new Response(null, { status: 204 });
-      }
-      // An app asks which topic is its own (made the first time), or says the one it was given no longer exists.
-      if (/\/topic$/.test(url.pathname)) {
-        const b = JSON.parse(await request.text()) as Record<string, unknown>;
-        const name = clean(b.app);
-        if (!name) return new Response(null, { status: 400 });
-        await load();
-        if (b.bad !== undefined && (state.topics[name] === Number(b.bad) || Number(await options.store?.shared?.get(topicKey(name))) === Number(b.bad))) {
-          delete state.topics[name];
-          await options.store?.shared?.set(topicKey(name), undefined);
-        }
-        const thread = await topicFor(name);
-        await save();
-        return new Response(JSON.stringify({ thread: thread ?? null }), { status: 200, headers: { "content-type": "application/json" } });
       }
       // An app says it reached somebody, from its own screens.
       if (/\/followup$/.test(url.pathname)) {

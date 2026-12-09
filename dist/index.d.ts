@@ -26,7 +26,6 @@ interface WatchtowerOptions {
     } | false;
     topicId?: number;
     topicFor?: (project: string) => number | undefined | Promise<number | undefined>;
-    topicGone?: (project: string, id: number) => void;
     recorder?: (event: WatchEvent) => void | AlertAnswer | Promise<void | AlertAnswer>;
     notifyUrl?: string;
     now?: () => number;
