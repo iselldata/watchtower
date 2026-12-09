@@ -1,30 +1,36 @@
 # Changelog
 
-## 0.7.0
+## 0.8.0
 
-Topics are settings, never made on the fly. Fixes a new topic for the same app on every deploy.
+Topics need no setup. Fixes 0.7.0, which sent an app that used to work to General.
 
-**Cause.** The app's name defaulted to the deployment's address (`VERCEL_PROJECT_PRODUCTION_URL`, then `VERCEL_URL`), and the monitor made a topic named
-after whatever name arrived, the first time it saw it. A different address, or several servers asking at once, made another topic.
-
-- **Never on the fly.** The monitor and the apps no longer create topics. An app's topic is `WATCHTOWER_TOPIC_ID`; its name is `WATCHTOWER_APP`
-  (or the `app` option). The name is never taken from the address, host or `VERCEL_URL`. No name: "Unnamed app", and the app does not register.
-- **No topic id:** the alert goes to the group's General topic with the app name first, and says once per start that the topic is not set up yet.
-- **New command, once per app:** `npx watchtower-topic create <App>` makes the topic and prints the id. It refuses when `WATCHTOWER_TOPIC_ID` is set.
-- **New command, cleanup:** `npx watchtower-topic delete <id> ...` deletes the duplicates you name. It asks first and never deletes General or the topic
-  in `WATCHTOWER_TOPIC_ID`.
-- Apps send their topic id when they register, so the monitor posts about an app in the same topic. The monitor's `/topic` route is gone.
-- Removed: `topicGone`, and the monitor's stored `topics`. The `TELEGRAM_TOPIC_ID` variable still works as a fallback for `WATCHTOWER_TOPIC_ID`.
+- **The topic list lives in Telegram.** A pinned message in the group's General topic, written by the bot, one line per app (`Passa: 9`). An app
+  reads it the first time it speaks (and keeps it in memory), posts in its topic, and makes the topic once if the app is not there. Two servers
+  making the same app's topic at the same moment end with the lowest id and the extra topic deleted.
+- **The name comes from the app's code**, not settings and never the web address: `createWatchtower({ app: siteConfig.name })`, else
+  `WATCHTOWER_APP`, else the `name` in `package.json`. A name that looks like an address is refused (not registered, no topic).
+- **Older settings are honoured, never broken.** `topicId`, `WATCHTOWER_TOPIC_ID` and `TELEGRAM_TOPIC_ID` still work and are added to the list.
+  Only when Telegram itself fails does an alert go to General, and it says why in the message. A chat without topics is unchanged.
+- **The monitor moves what it remembered into the list**, once (old versions kept `topics` in its state; web addresses are skipped). It also
+  answers `GET /api/watchtower/topics` (with the key) with the list. The monitor's own messages stay in General.
+- **Commands:** `watchtower-topic list`, `watchtower-topic add <App> <id>`, `watchtower-topic delete <id> ...` (asks first, never General or a topic in
+  the list). `create` is gone: nothing needs setting up.
+- Removed from 0.7.0: the "has no Telegram topic yet" notice.
 
 ### For apps
 
-Every app must now set, in `.env.local` and in Vercel (Production):
+Each app passes its name when it starts Watchtower, from its own site name, and nothing else:
 
-1. `WATCHTOWER_APP`: the app's name, for example `Passa`.
-2. `WATCHTOWER_TOPIC_ID`: the id of its topic. Get it once with `npx watchtower-topic create Passa` (needs `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`),
-   or, for an existing good topic, from its link (`t.me/c/<group>/<id>`). Without it alerts go to General with a notice.
+```ts
+createWatchtower({ app: siteConfig.name }); // or the metadata applicationName
+```
 
-Then redeploy the monitor and the app on 0.7.0.
+No `WATCHTOWER_APP` or `WATCHTOWER_TOPIC_ID` is needed (both still work if set). **Update and deploy the monitor first**, then the apps, so an app
+that already had a topic keeps it.
+
+## 0.7.0 (replaced by 0.8.0)
+
+Made topics a setting (`WATCHTOWER_APP`, `WATCHTOWER_TOPIC_ID`) and sent an app with no topic id to General. Do not use: 0.8.0 needs no settings.
 
 ## 0.6.2
 

@@ -408,10 +408,10 @@ test("a new app is watched without anyone editing a list: it registers itself, a
   const route = (u, i) => (u.startsWith("https://monitor.test") ? m.handle(new Request(u, i)) : w.fetch(u, i));
   const url = "https://newshop.example.com/api/health";
   w.apps[url] = () => new Response(JSON.stringify({ ok: true, checks: { database: "ok" } }));
-  const startServer = () => createWatchtower({ app: "newshop.example.com", healthUrl: url, monitorUrl: "https://monitor.test", monitorKey: "k", fetch: route });
+  const startServer = () => createWatchtower({ app: "Newshop", healthUrl: url, monitorUrl: "https://monitor.test", monitorKey: "k", fetch: route });
   assert.equal(await startServer().register(), true);
   assert.equal(w.sent.length, 1);
-  assert.match(first(w.sent[0]), /<b>newshop\.example\.com<\/b> · 🟢 NEW APP, now watched/);
+  assert.match(first(w.sent[0]), /<b>Newshop<\/b> · 🟢 NEW APP, now watched/);
   assert.match(w.sent[0], /Page: https:\/\/newshop\.example\.com\/api\/health/);
   assert.equal(await startServer().register(), true, "every time the server starts");
   assert.equal(w.sent.length, 1, "but a known app is not announced again");
@@ -421,7 +421,7 @@ test("a new app is watched without anyone editing a list: it registers itself, a
   t += 5 * 60_000;
   await m.tick();
   assert.equal(w.sent.length, 2);
-  assert.match(first(w.sent[1]), /<b>newshop\.example\.com<\/b> · 🔴 DOWN/);
+  assert.match(first(w.sent[1]), /<b>Newshop<\/b> · 🔴 DOWN/);
   w.restore();
 });
 
@@ -431,13 +431,13 @@ test("watchConsole registers the app, and only production, never a preview or a 
   const route = (u, i) => (u.startsWith("https://monitor.test") ? m.handle(new Request(u, i)) : w.fetch(u, i));
   const make = (o) => createWatchtower({ monitorUrl: "https://monitor.test", monitorKey: "k", healthUrl: "https://shop.example.com/api/health", fetch: route, ...o });
   const realError = console.error;
-  make({ app: "shop.example.com" }).watchConsole();
+  make({ app: "Shop" }).watchConsole();
   console.error = realError;
   await settle();
-  assert.deepEqual(Object.keys(m.state().registered), ["shop.example.com"]);
-  assert.equal(await make({}).register(), false, "an app with no WATCHTOWER_APP name is not registered, and the address is never used as its name");
+  assert.deepEqual(Object.keys(m.state().registered), ["Shop"]);
+  assert.equal(await make({ app: "shop.example.com" }).register(), false, "a web address is never an app's name");
   process.env.VERCEL_ENV = "preview";
-  assert.equal(await make({ app: "shop-git-branch.vercel.app" }).register(), false, "a preview is not an app");
+  assert.equal(await make({ app: "Shop" }).register(), false, "a preview is not an app");
   delete process.env.VERCEL_ENV;
   assert.equal(await createWatchtower({ app: "x.example.com", fetch: route }).register(), false, "without a monitor address it does nothing");
   w.restore();

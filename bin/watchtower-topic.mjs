@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// One-time commands for Telegram topics. See the README, "One topic per app".
-//   npx watchtower-topic create Passa
+// Commands for the Telegram topic list. See the README, "One topic per app".
+//   npx watchtower-topic list
+//   npx watchtower-topic add Passa 9
 //   npx watchtower-topic delete 12 13 14
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";

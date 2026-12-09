@@ -85,6 +85,8 @@ type State = {
   digestDay?: string;
   weekDay?: string;
   registered: Record<string, { url: string; at: number; notify?: string; topic?: number }>;
+  topicsAdopted?: boolean;
+  adoptedNames?: string[];
   queue: { html: string; first: number; failures: number; thread?: number; project?: string; markup?: unknown }[];
   days: Record<string, Record<string, Record<string, Bucket>>>;
   followups: Record<string, Item>;
@@ -337,12 +339,36 @@ export function createMonitor(options: MonitorOptions = {}) {
 
   const announced = new Set<string>();
 
-  // Where each app's topic is. Never made here: the app's own setting (WATCHTOWER_TOPIC_ID) says, and it tells the monitor when it registers.
-  // `topics` in the options covers an app that does not register. No topic means the group's General topic.
-  const topicFor = (name: string): number | undefined => {
+  // Where each app's topic is. A topic an app already uses (it says so when it registers, or `topics` in the options) is kept. Otherwise the list
+  // in Telegram has it, and makes it once if the app is new. The monitor's own messages have no topic.
+  const topicFor = (name: string): number | null | undefined => {
+    if (name === "Watchtower") return null;
     const id = state.registered[name]?.topic ?? options.topics?.[name];
     return Number.isInteger(id) && (id as number) > 1 ? id : undefined;
   };
+
+  // Once: topics the monitor remembered from before the list existed (old versions kept `topics` in its state) are written into the list, so an
+  // app that already had a topic keeps it. Names that are web addresses are not.
+  async function adoptOldTopics() {
+    if (state.topicsAdopted) return;
+    const old: Record<string, number> = { ...((state as { topics?: Record<string, number> }).topics ?? {}), ...(options.topics ?? {}) };
+    for (const [name, r] of Object.entries(state.registered)) if (r.topic) old[name] = r.topic;
+    const r = await watch.topics.adopt(old);
+    if (r.why) return;
+    state.topicsAdopted = true;
+    delete (state as { topics?: unknown }).topics;
+    if (r.added.length) state.adoptedNames = r.added;
+  }
+
+  // Which app a topic belongs to, for /followups sent inside it.
+  async function appOfTopic(thread: number | undefined): Promise<string | undefined> {
+    if (!thread) return undefined;
+    const direct = Object.keys(state.registered).find((n) => topicFor(n) === thread) ?? Object.keys(options.topics ?? {}).find((n) => topicFor(n) === thread);
+    if (direct) return direct;
+    const list = await watch.topics.list();
+    const name = list.ok ? list.entries.find((e) => e.id === thread)?.name : undefined;
+    return name ? (Object.keys(state.registered).find((n) => n.toLowerCase() === name.toLowerCase()) ?? name) : undefined;
+  }
 
   // ---- the bot: buttons under alerts, /followups, and the "it is fixed" message --------------------------------------------------
 
@@ -517,7 +543,7 @@ export function createMonitor(options: MonitorOptions = {}) {
     await load();
     await drainInbox();
     if (/^\/followups(@\w+)?(\s|$)/i.test(text)) {
-      const here = thread ? Object.keys(state.registered).find((n) => topicFor(n) === thread) ?? Object.keys(options.topics ?? {}).find((n) => topicFor(n) === thread) : undefined;
+      const here = await appOfTopic(thread);
       const apps = here ? [here] : [...new Set(openItems().map((i) => i.app))].sort();
       if (!apps.length) await reply("📋 No open follow-ups. Everyone is looked after.");
       for (const app of apps) {
@@ -835,6 +861,7 @@ export function createMonitor(options: MonitorOptions = {}) {
   async function tick() {
     try {
       await load();
+      await adoptOldTopics();
       await drainInbox();
       if (watch.queue.length) await watch.flush();
       await Promise.all(allApps().map((a) => checkApp(a).catch(() => undefined)));
@@ -862,6 +889,12 @@ export function createMonitor(options: MonitorOptions = {}) {
         if (!keyed && !cronOk) return new Response(null, { status: 401 });
         await tick();
         return new Response("Checked.", { status: 200 });
+      }
+      // What is in the topic list kept in Telegram (names and topic ids only), for the key holder.
+      if (request.method === "GET" && /\/topics$/.test(url.pathname)) {
+        if (!keyed) return new Response(null, { status: 401 });
+        const list = await watch.topics.list();
+        return Response.json(list.ok ? { forum: list.forum, topics: list.entries } : { error: list.why }, { status: list.ok ? 200 : 502 });
       }
       // Telegram's own call when somebody taps a button. It proves itself with the secret given when the webhook was set up.
       if (request.method === "POST" && /\/telegram$/.test(url.pathname)) {

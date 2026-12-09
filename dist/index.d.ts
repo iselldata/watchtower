@@ -1,3 +1,5 @@
+import { Entry } from './registry.js';
+
 type Kind = "error" | "rejected" | "browser" | "slow";
 interface WatchtowerOptions {
     token?: string;
@@ -25,7 +27,8 @@ interface WatchtowerOptions {
         to: number;
     } | false;
     topicId?: number;
-    topicFor?: (project: string) => number | undefined | Promise<number | undefined>;
+    topicSettleMs?: number;
+    topicFor?: (project: string) => number | null | undefined | Promise<number | null | undefined>;
     recorder?: (event: WatchEvent) => void | AlertAnswer | Promise<void | AlertAnswer>;
     notifyUrl?: string;
     now?: () => number;
@@ -105,6 +108,26 @@ declare function clock(ms: number, timeZone?: string, now?: number): string;
 declare const SEVERITY_LABEL: Record<Severity, string>;
 declare function fit(rows: string[], stack?: unknown, max?: number): string;
 declare function createWatchtower(options?: WatchtowerOptions): {
+    topics: {
+        list: () => Promise<{
+            ok: true;
+            forum: boolean;
+            entries: Entry[];
+        } | {
+            ok: false;
+            why: string;
+        } | {
+            readonly ok: false;
+            readonly why: "no Telegram group with topics is set up";
+        }>;
+        adopt: (known: Record<string, number>) => Promise<{
+            added: string[];
+            why?: string;
+        } | {
+            added: string[];
+            why: string;
+        }>;
+    };
     reportError: (where: string, error: unknown, extra?: WatchExtra) => void;
     reportRejected: (where: string, issues: Issue[]) => void;
     reportBrowserError: (body: unknown, userAgent: string | null) => void;

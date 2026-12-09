@@ -3,14 +3,17 @@
 // [browser] a page crashed on somebody's phone. Nothing a customer typed goes in: only where it happened, the field that was
 // refused and the message. No dependencies, and nothing here needs Node, so it also runs on the edge.
 
+import { createRegistry, looksLikeAddress, type Registry, type Tg } from "./registry.js";
+
 export type Kind = "error" | "rejected" | "browser" | "slow";
 
 export interface WatchtowerOptions {
   // Default: the TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables. Without both, nothing is sent and the logs still get everything.
   token?: string;
   chatId?: string;
-  // The app's name, the first word of every alert (for example "Passa"). Set it here or with WATCHTOWER_APP. It is never taken from the
-  // deployment's address, host or VERCEL_URL: those change with every deploy, and so would the name.
+  // The app's name, the first word of every alert and the name of its Telegram topic (for example "Passa"). Pass the app's own site name, such as
+  // siteConfig.name or the metadata applicationName. If none is given, WATCHTOWER_APP, then the "name" in the app's package.json. It is never taken
+  // from the deployment's address, host or VERCEL_URL: those change with every deploy, and so would the name.
   app?: string;
   // The same problem is sent once, then counted, and mentioned again after this long. Default five minutes.
   quietMs?: number;
@@ -45,13 +48,15 @@ export interface WatchtowerOptions {
   // Default 22 to 7. `false` turns it off. This needs the monitor (monitorUrl and monitorKey), which keeps what waits; without one nothing
   // can be kept safely, so alerts are sent at once, as before.
   quietHours?: { from: number; to: number } | false;
-  // The Telegram topic (message_thread_id) this app's alerts go to, for a group with topics. Set it here or with WATCHTOWER_TOPIC_ID. Topics are
-  // never made on the fly: make it once with `npx watchtower-topic create <App>` and save the id. Without it alerts go to the group's General topic
-  // with a line saying the topic is not set up yet. WATCHTOWER_TOPIC_ID=none says this chat has no topics, so nothing is said.
+  // Topics need no setup: the first time an app speaks, Watchtower looks its name up in a list it keeps in Telegram itself (a pinned message in the
+  // group's General topic) and posts in that topic, making the topic once if the app is not there. `topicId` (or WATCHTOWER_TOPIC_ID, or the older
+  // TELEGRAM_TOPIC_ID) is optional: an app that already has a topic keeps it, and it is added to the list. WATCHTOWER_TOPIC_ID=none turns topics off.
   topicId?: number;
-  // For the monitor itself: where each app's topic is (the apps tell it when they register), and where to put what waits for the morning.
-  // Apps do not set these.
-  topicFor?: (project: string) => number | undefined | Promise<number | undefined>;
+  // How long to wait, in milliseconds, before checking that nobody else made the same app's topic at the same moment. Default 600.
+  topicSettleMs?: number;
+  // For the monitor itself: the topic an app already uses (the apps tell it when they register). A number is kept and added to the list, null
+  // means no topic at all (the monitor's own messages), undefined means look it up in the list. Apps do not set this.
+  topicFor?: (project: string) => number | null | undefined | Promise<number | null | undefined>;
   recorder?: (event: WatchEvent) => void | AlertAnswer | Promise<void | AlertAnswer>;
   // Where the monitor sends "it is fixed" messages for this app (see notifyHandler). Default: WATCHTOWER_NOTIFY_URL, else
   // https://<the app's production address>/api/watchtower/notify.
@@ -474,13 +479,35 @@ export function fit(rows: string[], stack?: unknown, max = MAX_MESSAGE): string 
 
 const env = (name: string): string | undefined => (typeof process !== "undefined" ? process.env?.[name] : undefined);
 
+// One registry (and one memory of topics) per bot and group in this process, however many times Watchtower is started in it.
+const sendDefault = (...args: Parameters<typeof fetch>) => fetch(...args);
+const registries = new WeakMap<object, Map<string, Registry>>();
+let packageName: string | null | undefined;
+// The "name" in the app's package.json, made readable ("my-shop" becomes "My Shop"). Only where Node can read it; never an address.
+function nameFromPackage(): string | undefined {
+  if (packageName === undefined) {
+    packageName = null;
+    try {
+      const fs = (globalThis as { process?: { getBuiltinModule?: (id: string) => { readFileSync(p: string, e: string): string } | undefined; cwd?: () => string } }).process;
+      const mod = fs?.getBuiltinModule?.("node:fs");
+      const raw = (JSON.parse(mod?.readFileSync(`${fs?.cwd?.() ?? "."}/package.json`, "utf8") ?? "{}") as { name?: unknown }).name;
+      const base = typeof raw === "string" ? (raw.split("/").pop() ?? "") : "";
+      const pretty = base.replace(/[-_]+/g, " ").trim().replace(/\b[a-z]/g, (c) => c.toUpperCase());
+      if (pretty && !looksLikeAddress(pretty)) packageName = pretty;
+    } catch {
+      packageName = null;
+    }
+  }
+  return packageName ?? undefined;
+}
+
 export function createWatchtower(options: WatchtowerOptions = {}) {
   const token = () => options.token ?? env("TELEGRAM_BOT_TOKEN");
   const chat = () => options.chatId ?? env("TELEGRAM_CHAT_ID");
   const quietMs = options.quietMs ?? 5 * 60_000;
   const perMinute = options.perMinute ?? 12;
-  const send = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
-  const named = () => options.app ?? env("WATCHTOWER_APP");
+  const send = options.fetch ?? sendDefault;
+  const named = () => options.app ?? env("WATCHTOWER_APP") ?? nameFromPackage();
   const app = () => named() ?? "Unnamed app";
 
   // Each server keeps its own count, which is enough to stop one bug on a busy shop being a flood. For each problem it also keeps who it
@@ -643,34 +670,65 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     }
   }
 
-  // The topic is a setting, never something made on the fly: this app's own is WATCHTOWER_TOPIC_ID. For another app's alert (the monitor's)
-  // the `topicFor` option says where it is. No id means the group's General topic.
+  // Topics need no setup. An older setting for this app's topic (topicId, WATCHTOWER_TOPIC_ID, TELEGRAM_TOPIC_ID) is still honoured and is added
+  // to the list; otherwise the app is looked up in the list Watchtower keeps in Telegram (src/registry.ts), and its topic is made once if it is
+  // not there yet. A group without topics, or Telegram failing, means General, and in the second case the message says why.
   const fixedTopic = (): number | undefined => {
     const v = options.topicId ?? Number(env("WATCHTOWER_TOPIC_ID") ?? env("TELEGRAM_TOPIC_ID"));
     return Number.isInteger(v) && v > 1 ? v : undefined;
   };
   const noTopicsHere = () => /^(none|off|0)$/i.test(env("WATCHTOWER_TOPIC_ID") ?? "");
-  async function topicOf(project: string): Promise<number | undefined> {
+  const registry = (): Registry | undefined => {
+    const t = token();
+    const c = chat();
+    if (!t || !c || !/^-100/.test(String(c))) return undefined;
+    let byChat = registries.get(send);
+    if (!byChat) registries.set(send, (byChat = new Map()));
+    const k = `${t}|${c}`;
+    let r = byChat.get(k);
+    if (!r) {
+      const tg: Tg = async (method, body) => {
+        const res = await send(`https://api.telegram.org/bot${t}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
+        try {
+          return (await res.json()) as Awaited<ReturnType<Tg>>;
+        } catch {
+          return { ok: false, description: `Telegram answered ${res.status} with nothing readable` };
+        }
+      };
+      byChat.set(k, (r = createRegistry(tg, c, { settleMs: options.topicSettleMs })));
+    }
+    return r;
+  };
+  async function topicOf(project: string): Promise<{ thread?: number; why?: string }> {
     try {
-      if (options.topicFor) return await options.topicFor(project);
-      return project === app() ? fixedTopic() : undefined;
+      const reg = registry();
+      if (noTopicsHere()) return {};
+      if (!reg) return project === app() && fixedTopic() ? { thread: fixedTopic() } : {};
+      let known: number | undefined;
+      if (options.topicFor) {
+        const v = await options.topicFor(project);
+        if (v === null) return {};
+        known = v;
+      } else if (project === app()) known = fixedTopic();
+      // The monitor still watches apps that once registered under their web address: they stay in General, quietly, until they register by name.
+      if (options.topicFor && looksLikeAddress(project)) return {};
+      if (project === "Unnamed app" || looksLikeAddress(project)) return { why: "this app has no name of its own (pass its site name to Watchtower), so it has no topic" };
+      const r = await reg.ensure(project, { known });
+      return { thread: r.id, why: r.why };
     } catch {
-      return undefined;
+      return { why: "could not look up the topic" };
     }
   }
 
-  // A topic that was deleted: the alert still goes to General, and it is said in the logs.
+  // A topic that was deleted: the alert still goes to General, the list is read again next time, and it is said in the logs.
   function topicBad(project: string | undefined, id: number) {
     try {
-      console.warn(`[watchtower] the Telegram topic ${id} for ${project ?? "this app"} does not exist any more: alerts go to General until WATCHTOWER_TOPIC_ID is fixed`);
+      if (project) registry()?.forget(project);
+      console.warn(`[watchtower] the Telegram topic ${id} for ${project ?? "this app"} does not exist any more: alerts go to General for now`);
     } catch {
       // Not worth a second problem.
     }
   }
-
-  // Said once per server start in a message that goes to General because the app has no topic yet, so the gap is seen and fixed.
-  const toldNoTopic = new Set<string>();
-  const noTopicLine = (project: string) => `ℹ️ ${esc(project)} has no Telegram topic yet: run <code>npx watchtower-topic create ${esc(project)}</code> and save the id as WATCHTOWER_TOPIC_ID.`;
 
   // One try at Telegram. The message is HTML so a phone number can be tapped; if Telegram refuses it, the same words go again as plain
   // text, which still reaches the owner (Telegram makes phone numbers in plain text tappable too). `retry` says whether trying again can help.
@@ -755,12 +813,13 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     if (!token() || !chat()) return;
     const first = Date.now();
     const project = o.project ?? app();
-    const thread = await Promise.race([topicOf(project), new Promise<undefined>((done) => setTimeout(() => done(undefined), 3000))]);
-    // A group with topics, an app with none: it is posted in General with the app's name first, and told once that the topic is missing.
-    if (!thread && /^-100/.test(String(chat())) && !noTopicsHere() && !toldNoTopic.has(project) && (options.topicFor || project === app())) {
-      toldNoTopic.add(project);
+    const found = await Promise.race([topicOf(project), new Promise<{ thread?: number; why?: string }>((done) => setTimeout(() => done({ why: "Telegram was too slow to look up the topic" }), 8000))]);
+    const thread = found.thread;
+    // Only when Telegram itself fails does an alert go to General instead of its topic, and it says why.
+    if (found.why) {
+      const line = `ℹ️ Sent here, not in the ${esc(project)} topic: ${esc(found.why)}.`;
       const cut1 = html.indexOf("\n");
-      html = cut1 < 0 ? `${html}\n${noTopicLine(project)}` : `${html.slice(0, cut1)}\n${noTopicLine(project)}${html.slice(cut1)}`;
+      html = cut1 < 0 ? `${html}\n${line}` : `${html.slice(0, cut1)}\n${line}${html.slice(cut1)}`;
     }
     const where = { thread, project, markup: o.markup };
     const r = await deliver(html, where);
@@ -1184,9 +1243,13 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
       const vercelEnv = env("VERCEL_ENV");
       if (base && !named() && !warnedUnnamed) {
         warnedUnnamed = true;
-        console.warn("[watchtower] WATCHTOWER_APP is not set, so this app is not registered with the monitor. Set it to the app's name, for example Passa.");
+        console.warn("[watchtower] this app has no name, so it is not registered with the monitor. Pass the site name: createWatchtower({ app: siteConfig.name }).");
       }
-      if (!base || !named() || (registered && !o.url) || (vercelEnv && vercelEnv !== "production")) return false;
+      if (base && named() && looksLikeAddress(name) && !warnedUnnamed) {
+        warnedUnnamed = true;
+        console.warn("[watchtower] the app's name looks like a web address, so it is not registered. Pass the app's own name: createWatchtower({ app: siteConfig.name }).");
+      }
+      if (!base || !named() || looksLikeAddress(name) || (registered && !o.url) || (vercelEnv && vercelEnv !== "production")) return false;
       const host = env("VERCEL_PROJECT_PRODUCTION_URL");
       const url = o.url ?? options.healthUrl ?? env("WATCHTOWER_HEALTH_URL") ?? (host ? `https://${host}/api/health` : undefined);
       if (!url) return false;
@@ -1306,7 +1369,12 @@ export function createWatchtower(options: WatchtowerOptions = {}) {
     return reportProvider(provider, o.check ?? "API key", state, days <= 0 ? `The key expired on ${new Date(at).toISOString().slice(0, 10)}.` : `The key expires in ${days} day${days === 1 ? "" : "s"}, on ${new Date(at).toISOString().slice(0, 10)}.`, o);
   };
 
-  return { reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, announce, say, followedUp, notifyHandler, flush: drain, providerStates, queue, register };
+  // The topic list kept in Telegram: what is in it, and adding topics an app had before the list existed (the monitor does this once).
+  const topics = {
+    list: async () => registry()?.list() ?? ({ ok: false, why: "no Telegram group with topics is set up" } as const),
+    adopt: async (known: Record<string, number>) => registry()?.adopt(known) ?? { added: [] as string[], why: "no Telegram group with topics is set up" },
+  };
+  return { topics, reportError, reportRejected, reportBrowserError, handleBrowserErrorReport, handleErrorReportTest, onRequestError, watchConsole, setWho, reportSlow, timed, timedHandler, healthCheck, checkIn, reportProvider, providerBalance, providerSender, providerKeyExpiry, sendDigest, announce, say, followedUp, notifyHandler, flush: drain, providerStates, queue, register };
 }
 
 // The one most apps need, reading its keys from the environment.

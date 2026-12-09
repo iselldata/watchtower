@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createWatchtower } from "../dist/index.js";
 import { createMonitor } from "../dist/monitor.js";
+import { group } from "./fakegroup.mjs";
+import { MARK } from "../dist/registry.js";
 
 const settle = (ms = 60) => new Promise((r) => setTimeout(r, ms));
 const at = (day, hour, minute = 0) => Date.UTC(2026, 11, day, hour, minute); // December 2026, Accra time is UTC
@@ -16,12 +18,12 @@ function quiet() {
 
 // Samuella's group (chat -100) with topics, a monitor with a store, and an app called Passa that can send WhatsApp messages.
 function world({ canNotify = true, allowedUsers } = {}) {
-  const calls = [];
+  const g = group();
+  const calls = g.calls;
   const sentToCustomers = [];
-  const made = { Passa: 101 }; // the topic id saved as WATCHTOWER_TOPIC_ID for Passa
-  const created = [];
+  const made = g.made;
   const box = [];
-  const mem = { state: { registered: { Passa: { url: "https://passa.test/api/health", topic: 101, at: 0, notify: "https://passa.test/api/watchtower/notify" } } } };
+  const mem = { state: { registered: { Passa: { url: "https://passa.test/api/health", at: 0, notify: "https://passa.test/api/watchtower/notify" } } } };
   const clock = { t: at(7, 14) };
   const store = {
     load: () => (mem.state ? structuredClone(mem.state) : undefined),
@@ -33,16 +35,7 @@ function world({ canNotify = true, allowedUsers } = {}) {
   let nextMessage = 1000;
   const fetch = async (url, init) => {
     const u = String(url);
-    if (u.startsWith("https://api.telegram.org/")) {
-      const method = u.split("/").pop();
-      const body = JSON.parse(init.body);
-      if (method === "createForumTopic") {
-        created.push(body.name); // never expected
-        return new Response(JSON.stringify({ ok: true, result: { message_thread_id: 999 } }));
-      }
-      calls.push({ method, ...body });
-      return new Response(JSON.stringify({ ok: true, result: { message_id: nextMessage++ } }));
-    }
+    if (u.startsWith("https://api.telegram.org/")) return g.handle(url, init);
     if (u.startsWith("https://monitor.test/")) return monitor.handle(new Request(u, init));
     if (u === "https://passa.test/api/watchtower/notify") {
       if (!canNotify) return new Response("not found", { status: 404 });
@@ -50,9 +43,9 @@ function world({ canNotify = true, allowedUsers } = {}) {
     }
     throw new Error("no such address");
   };
-  monitor = createMonitor({ token: "t", chatId: "-100", key: "k", fetch, now: () => clock.t, store, topics: made, digestHour: 8, timeZone: "Africa/Accra", allowedUsers });
+  monitor = createMonitor({ token: "t", chatId: "-100", key: "k", fetch, now: () => clock.t, store, digestHour: 8, timeZone: "Africa/Accra", allowedUsers, topicSettleMs: 5 });
   const app = (name) => {
-    const w = createWatchtower({ app: name, topicId: made[name], token: "t", chatId: "-100", monitorUrl: "https://monitor.test/api/watchtower", monitorKey: "k", fetch, now: () => clock.t, timeZone: "Africa/Accra", retryMs: [15] });
+    const w = createWatchtower({ app: name, token: "t", chatId: "-100", monitorUrl: "https://monitor.test/api/watchtower", monitorKey: "k", fetch: async (u, i) => fetch(u, i), now: () => clock.t, timeZone: "Africa/Accra", retryMs: [15], topicSettleMs: 5 });
     // Passa's own route, app/api/watchtower/notify/route.ts: it sends with its own WhatsApp or SMS account.
     w.__notify = w.notifyHandler(async ({ who, text, channel }) => {
       if (who.Phone === "+233000000000") throw new Error("number not reachable");
@@ -61,13 +54,13 @@ function world({ canNotify = true, allowedUsers } = {}) {
     if (name === "Passa") passaApp = w;
     return w;
   };
-  const messages = () => calls.filter((c) => c.method === "sendMessage");
+  const messages = () => calls.filter((c) => c.method === "sendMessage" && !String(c.text).startsWith(MARK));
   const tg = (update) => monitor.handle(new Request("https://monitor.test/api/watchtower/telegram", { method: "POST", headers: { "x-telegram-bot-api-secret-token": "k", "content-type": "application/json" }, body: JSON.stringify(update) }));
   const tap = (data, o = {}) => tg({ callback_query: { id: `cb${nextMessage++}`, data, from: { id: o.from ?? 5 }, message: { message_id: o.message ?? 7, message_thread_id: o.thread, chat: { id: o.chat ?? "-100" } } } });
   const say = (text, o = {}) => tg({ message: { message_id: nextMessage++, text, from: { id: o.from ?? 5 }, chat: { id: o.chat ?? "-100" }, message_thread_id: o.thread, reply_to_message: o.replyTo ? { message_id: o.replyTo } : undefined } });
   const toasts = () => calls.filter((c) => c.method === "answerCallbackQuery" && c.text).map((c) => c.text);
   const buttons = (m) => (m.reply_markup?.inline_keyboard ?? []).flat();
-  return { calls, messages, sentToCustomers, made, created, monitor, app, clock, mem, tap, say, toasts, buttons };
+  return { calls, messages, sentToCustomers, made, monitor, app, clock, mem, tap, say, toasts, buttons };
 }
 
 const ama = { Name: "Ama Test", Phone: "+233241234567", WhatsApp: "+233241234567", Account: "ama-test", Open: "https://passa.test/admin/users/ama-test" };

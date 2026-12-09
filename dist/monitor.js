@@ -5,7 +5,8 @@ import {
   formatDuration,
   parseDuration,
   reach
-} from "./chunk-QU7VPCZE.js";
+} from "./chunk-EE5JMDUQ.js";
+import "./chunk-JWV2TXF7.js";
 
 // src/monitor.ts
 import { createServer } from "http";
@@ -224,9 +225,28 @@ function createMonitor(options = {}) {
   };
   const announced = /* @__PURE__ */ new Set();
   const topicFor = (name) => {
+    if (name === "Watchtower") return null;
     const id = state.registered[name]?.topic ?? options.topics?.[name];
     return Number.isInteger(id) && id > 1 ? id : void 0;
   };
+  async function adoptOldTopics() {
+    if (state.topicsAdopted) return;
+    const old = { ...state.topics ?? {}, ...options.topics ?? {} };
+    for (const [name, r2] of Object.entries(state.registered)) if (r2.topic) old[name] = r2.topic;
+    const r = await watch.topics.adopt(old);
+    if (r.why) return;
+    state.topicsAdopted = true;
+    delete state.topics;
+    if (r.added.length) state.adoptedNames = r.added;
+  }
+  async function appOfTopic(thread) {
+    if (!thread) return void 0;
+    const direct = Object.keys(state.registered).find((n) => topicFor(n) === thread) ?? Object.keys(options.topics ?? {}).find((n) => topicFor(n) === thread);
+    if (direct) return direct;
+    const list = await watch.topics.list();
+    const name = list.ok ? list.entries.find((e) => e.id === thread)?.name : void 0;
+    return name ? Object.keys(state.registered).find((n) => n.toLowerCase() === name.toLowerCase()) ?? name : void 0;
+  }
   const allowedUsers = () => (options.allowedUsers ?? (process.env.WATCHTOWER_ALLOWED_USERS ?? "").split(",")).map((x) => String(x).trim()).filter(Boolean);
   const mine = (chatId, userId) => !!chat() && String(chatId) === String(chat()) && (!allowedUsers().length || allowedUsers().includes(String(userId)));
   const ago = (ms) => formatDuration(now() - ms);
@@ -383,7 +403,7 @@ ${peopleWord(items.length)} affected, but nobody has a phone number, so there is
     await load();
     await drainInbox();
     if (/^\/followups(@\w+)?(\s|$)/i.test(text)) {
-      const here = thread ? Object.keys(state.registered).find((n) => topicFor(n) === thread) ?? Object.keys(options.topics ?? {}).find((n) => topicFor(n) === thread) : void 0;
+      const here = await appOfTopic(thread);
       const apps = here ? [here] : [...new Set(openItems().map((i) => i.app))].sort();
       if (!apps.length) await reply("\u{1F4CB} No open follow-ups. Everyone is looked after.");
       for (const app of apps) {
@@ -680,6 +700,7 @@ ${url ? "Everyone on the list has already been told." : `${esc(d.app)} has not r
   async function tick() {
     try {
       await load();
+      await adoptOldTopics();
       await drainInbox();
       if (watch.queue.length) await watch.flush();
       await Promise.all(allApps().map((a) => checkApp(a).catch(() => void 0)));
@@ -704,6 +725,11 @@ ${url ? "Everyone on the list has already been told." : `${esc(d.app)} has not r
         if (!keyed && !cronOk) return new Response(null, { status: 401 });
         await tick();
         return new Response("Checked.", { status: 200 });
+      }
+      if (request.method === "GET" && /\/topics$/.test(url.pathname)) {
+        if (!keyed) return new Response(null, { status: 401 });
+        const list = await watch.topics.list();
+        return Response.json(list.ok ? { forum: list.forum, topics: list.entries } : { error: list.why }, { status: list.ok ? 200 : 502 });
       }
       if (request.method === "POST" && /\/telegram$/.test(url.pathname)) {
         if (!secret || !safeEqual(request.headers.get("x-telegram-bot-api-secret-token") ?? "", secret)) return new Response(null, { status: 401 });

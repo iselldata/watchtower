@@ -1,4 +1,5 @@
 import { WatchtowerOptions, ProviderState, Severity, WatchWho, WatchExtra, Issue, WatchPlace } from './index.js';
+import { Entry } from './registry.js';
 
 interface MonitorApp {
     name: string;
@@ -97,6 +98,8 @@ type State = {
         notify?: string;
         topic?: number;
     }>;
+    topicsAdopted?: boolean;
+    adoptedNames?: string[];
     queue: {
         html: string;
         first: number;
@@ -127,6 +130,26 @@ declare function createMonitor(options?: MonitorOptions): {
     };
     state: () => State;
     watch: {
+        topics: {
+            list: () => Promise<{
+                ok: true;
+                forum: boolean;
+                entries: Entry[];
+            } | {
+                ok: false;
+                why: string;
+            } | {
+                readonly ok: false;
+                readonly why: "no Telegram group with topics is set up";
+            }>;
+            adopt: (known: Record<string, number>) => Promise<{
+                added: string[];
+                why?: string;
+            } | {
+                added: string[];
+                why: string;
+            }>;
+        };
         reportError: (where: string, error: unknown, extra?: WatchExtra) => void;
         reportRejected: (where: string, issues: Issue[]) => void;
         reportBrowserError: (body: unknown, userAgent: string | null) => void;
@@ -247,6 +270,26 @@ declare function vercelMonitor(options: MonitorOptions): {
         };
         state: () => State;
         watch: {
+            topics: {
+                list: () => Promise<{
+                    ok: true;
+                    forum: boolean;
+                    entries: Entry[];
+                } | {
+                    ok: false;
+                    why: string;
+                } | {
+                    readonly ok: false;
+                    readonly why: "no Telegram group with topics is set up";
+                }>;
+                adopt: (known: Record<string, number>) => Promise<{
+                    added: string[];
+                    why?: string;
+                } | {
+                    added: string[];
+                    why: string;
+                }>;
+            };
             reportError: (where: string, error: unknown, extra?: WatchExtra) => void;
             reportRejected: (where: string, issues: Issue[]) => void;
             reportBrowserError: (body: unknown, userAgent: string | null) => void;
