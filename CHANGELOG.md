@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1
+
+A shorter morning digest and weekly summary.
+
+- **Morning digest:** a bold one-line summary ("4 problems, 3 people hit, 3 still need a call"), the worst problem, and the first three people to call
+  with their numbers. Everything else (what broke, what waited, the full follow-up list) is folded under **Details**.
+- **Weekly summary:** a one-line summary and the worst problem on top; the top five problems are folded.
+
 ## 0.8.0
 
 Topics need no setup. Fixes 0.7.0, which sent an app that used to work to General.

@@ -254,7 +254,8 @@ test("4. morning digest: at 08:00 each app gets what broke, how many people, wha
   assert.match(text, /⚠️ Error in POST \/api\/cart: 2 times, 2 people \(1 at night\)/);
   assert.match(text, /📝 A form was turned away: POST \/api\/signup: once/);
   assert.match(text, /Alerts that waited for this digest: 3/);
-  assert.match(text, /People hit: 3/);
+  assert.match(text, /4 problems, 3 people hit, 3 still need a call\nWorst: 🚨 Error in POST \/api\/pay \(once\)/);
+  assert.match(passa.text, /<blockquote expandable>/, "the long part is folded");
   assert.match(text, /Follow-ups still open \(3\)/);
   for (const name of ["Ama Mensah", "Kofi Boateng", "Esi Owusu"]) assert.ok(text.includes(name), name);
   assert.match(passa.text, /<a href="tel:\+233201112222">/, "the phone numbers can be tapped");
@@ -390,9 +391,7 @@ test("5. weekly: on Monday, per app, the top five problems, how many people, how
   assert.equal(rows.length, 5, "the top five");
   assert.match(rows[0], /^1\. 🚨 Error in POST \/api\/pay/, "the worst first");
   assert.match(rows[1], /^2\. .*Error in POST \/api\/thing5: 5 times, 5 people/);
-  assert.match(text, /People affected: 18/);
-  assert.match(text, /Followed up: 1/);
-  assert.match(text, /Still open: 17/);
+  assert.match(text, /\d+ alerts, 18 people affected, 1 followed up, 17 still open/);
   const overview = w.messages().slice(n).find((m) => /<b>Watchtower<\/b> · 📅 WEEKLY SUMMARY/.test(m.text));
   assert.match(overview.text, /Passa: 20 alerts, 18 people, 1 followed up, 17 open/);
   // Once, and not on other days.

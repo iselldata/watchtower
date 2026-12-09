@@ -1043,6 +1043,7 @@ export {
   formatDuration,
   clock,
   SEVERITY_LABEL,
+  folded,
   fit,
   createWatchtower,
   reportError,

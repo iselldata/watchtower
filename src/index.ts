@@ -442,7 +442,7 @@ function peopleLines(o: { who?: WatchWho; extra?: WatchWho[]; more?: number; eve
 }
 
 // A short top, the rest folded under "Details" (Telegram shows an expandable block; a client that cannot shows it all).
-function folded(top: string[], details: string[], stack?: unknown): string {
+export function folded(top: string[], details: string[], stack?: unknown): string {
   const head = top.filter(Boolean).join("\n");
   return `${head}\n<blockquote expandable>${fit(["Details:", ...details], stack, Math.max(600, MAX_MESSAGE - head.length - 60))}</blockquote>`;
 }

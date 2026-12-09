@@ -10,7 +10,7 @@
 // (vercelMonitor), and everything else is the same.
 import { createServer } from "node:http";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { clock, createWatchtower, esc, formatDuration, parseDuration, reach, type ProviderState, type Severity, type WatchEvent, type WatchWho, type WatchtowerOptions } from "./index";
+import { clock, createWatchtower, esc, folded, formatDuration, parseDuration, reach, type ProviderState, type Severity, type WatchEvent, type WatchWho, type WatchtowerOptions } from "./index";
 
 export interface MonitorApp {
   name: string;
@@ -650,17 +650,31 @@ export function createMonitor(options: MonitorOptions = {}) {
       const waiting = open(app);
       if (!sum.total && !waiting.length) continue;
       const list = sum.kinds.slice(0, 8).map((k) => `${ICON[k.s]} ${esc(k.t)}: ${times(k.n)}${k.people.size ? `, ${peopleWord(k.people.size)}` : ""}${k.h ? ` (${k.h} at night)` : ""}`);
-      const rows = [
+      const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+      const worst = sum.kinds[0];
+      const callFirst = waiting.slice(0, 3).map((i) => {
+        const phone = pickOf(i.who, "phone");
+        return `${ICONS[i.status]} ${esc(nameOf(i.who))}${phone ? ` · ${linkOf("phone", phone)}` : ""}`;
+      });
+      const top = [
         `<b>${esc(app)}</b> · 🌅 MORNING DIGEST`,
-        `What broke yesterday (${nice(yesterday)}) and overnight`,
-        ...(sum.total ? ["What broke:", ...list, sum.kinds.length > 8 ? `and ${sum.kinds.length - 8} more kinds` : "", `Alerts that waited for this digest: ${sum.held}`, `People hit: ${sum.hit.size}`] : ["Nothing broke."]),
-        waiting.length ? `Follow-ups still open (${waiting.length}):` : "Follow-ups still open: none",
+        sum.total
+          ? `<b>${plural(sum.kinds.length, "problem", "problems")}, ${peopleWord(sum.hit.size)} hit, ${waiting.length} still ${waiting.length === 1 ? "needs" : "need"} a call</b>`
+          : `<b>Nothing broke, ${waiting.length} still ${waiting.length === 1 ? "needs" : "need"} a call</b>`,
+        worst ? `Worst: ${ICON[worst.s]} ${esc(worst.t)} (${times(worst.n)})` : "",
+        waiting.length ? "Call first:" : "",
+        ...callFirst,
+        waiting.length > 3 ? `and ${waiting.length - 3} more (Details, or type /followups here)` : "",
+      ];
+      const details = [
+        ...(sum.total ? ["What broke yesterday (" + nice(yesterday) + ") and overnight:", ...list, sum.kinds.length > 8 ? `and ${sum.kinds.length - 8} more kinds` : "", `Alerts that waited for this digest: ${sum.held}`] : []),
+        waiting.length ? `Follow-ups still open (${waiting.length}):` : "",
         ...waiting.slice(0, 8).map((i) => `${itemLines(i)}\n`),
         waiting.length > 8 ? `and ${waiting.length - 8} more` : "",
         waiting.length ? "Move them on with the buttons under their alerts, or type /followups here." : "",
         Object.keys(state.followups).length >= 1000 ? "❗ The follow-up list is full (1000). New people are not added until some are closed." : "",
       ];
-      await watch.say(rows.join("\n"), { project: app });
+      await watch.say(folded(top, details), { project: app });
     }
     for (const app of allApps().map((a) => a.name)) if (!summed(app, [yesterday, today]).total && !open(app).length) quiet.push(app);
     return quiet;
@@ -676,17 +690,13 @@ export function createMonitor(options: MonitorOptions = {}) {
       const hit = [...sum.hit];
       const still = hit.filter((id) => mineItems.some((i) => i.pid === id && isOpen(i))).length;
       const followed = hit.filter((id) => mineItems.some((i) => i.pid === id) && !mineItems.some((i) => i.pid === id && isOpen(i))).length;
-      const rows = [
+      const rows = folded([
         `<b>${esc(app)}</b> · 📅 WEEKLY SUMMARY`,
-        `The week to ${nice(days[0] ?? "")}`,
-        "Top problems:",
-        ...sum.kinds.slice(0, 5).map((k, i) => `${i + 1}. ${ICON[k.s]} ${esc(k.t)}: ${times(k.n)}${k.people.size ? `, ${peopleWord(k.people.size)}` : ""}`),
-        `People affected: ${sum.hit.size}`,
-        `Followed up: ${followed}`,
-        `Still open: ${still}`,
-      ];
+        `<b>${sum.total} alert${sum.total === 1 ? "" : "s"}, ${peopleWord(sum.hit.size)} affected, ${followed} followed up, ${still} still open</b>`,
+        sum.kinds[0] ? `Worst: ${ICON[sum.kinds[0].s]} ${esc(sum.kinds[0].t)} (${times(sum.kinds[0].n)})` : "",
+      ], [`The week to ${nice(days[0] ?? "")}. Top problems:`, ...sum.kinds.slice(0, 5).map((k, i) => `${i + 1}. ${ICON[k.s]} ${esc(k.t)}: ${times(k.n)}${k.people.size ? `, ${peopleWord(k.people.size)}` : ""}`)]);
       overview.push(`${esc(app)}: ${sum.total} alert${sum.total === 1 ? "" : "s"}, ${peopleWord(sum.hit.size)}, ${followed} followed up, ${still} open`);
-      await watch.say(rows.join("\n"), { project: app });
+      await watch.say(rows, { project: app });
     }
     await watch.say([`<b>Watchtower</b> · 📅 WEEKLY SUMMARY`, `The week to ${nice(days[0] ?? "")}`, ...(overview.length ? overview : ["No app had a problem this week."])].join("\n"));
   }

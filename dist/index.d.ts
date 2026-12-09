@@ -106,6 +106,7 @@ declare function parseDuration(value: unknown, fallback: number): number;
 declare function formatDuration(ms: number): string;
 declare function clock(ms: number, timeZone?: string, now?: number): string;
 declare const SEVERITY_LABEL: Record<Severity, string>;
+declare function folded(top: string[], details: string[], stack?: unknown): string;
 declare function fit(rows: string[], stack?: unknown, max?: number): string;
 declare function createWatchtower(options?: WatchtowerOptions): {
     topics: {
@@ -312,4 +313,4 @@ declare const notifyHandler: (sender: (job: {
     app: string;
 }) => void | Promise<void>) => (request: Request) => Promise<Response>;
 
-export { type AlertAnswer, type Explanation, type Issue, KNOWN, type Kind, LEVEL, type ProviderState, SEVERITY_LABEL, type Severity, type WatchEvent, type WatchExtra, type WatchPlace, type WatchStatus, type WatchWho, type WatchtowerOptions, type Who, checkIn, clock, createWatchtower, cut, esc, fit, followedUp, formatDuration, handleBrowserErrorReport, handleErrorReportTest, healthCheck, notifyHandler, onRequestError, parseDuration, providerBalance, providerKeyExpiry, providerSender, reach, register, reportBrowserError, reportError, reportProvider, reportRejected, reportSlow, sendDigest, setWho, timed, timedHandler, watchConsole, whoLines };
+export { type AlertAnswer, type Explanation, type Issue, KNOWN, type Kind, LEVEL, type ProviderState, SEVERITY_LABEL, type Severity, type WatchEvent, type WatchExtra, type WatchPlace, type WatchStatus, type WatchWho, type WatchtowerOptions, type Who, checkIn, clock, createWatchtower, cut, esc, fit, folded, followedUp, formatDuration, handleBrowserErrorReport, handleErrorReportTest, healthCheck, notifyHandler, onRequestError, parseDuration, providerBalance, providerKeyExpiry, providerSender, reach, register, reportBrowserError, reportError, reportProvider, reportRejected, reportSlow, sendDigest, setWho, timed, timedHandler, watchConsole, whoLines };

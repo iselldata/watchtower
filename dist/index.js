@@ -8,6 +8,7 @@ import {
   cut,
   esc,
   fit,
+  folded,
   followedUp,
   formatDuration,
   handleBrowserErrorReport,
@@ -32,7 +33,7 @@ import {
   timedHandler,
   watchConsole,
   whoLines
-} from "./chunk-EE5JMDUQ.js";
+} from "./chunk-X6MYHMD4.js";
 import "./chunk-JWV2TXF7.js";
 export {
   KNOWN,
@@ -44,6 +45,7 @@ export {
   cut,
   esc,
   fit,
+  folded,
   followedUp,
   formatDuration,
   handleBrowserErrorReport,
